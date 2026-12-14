@@ -104,9 +104,41 @@ input:focus {
     border-color: var(--blue);
 }
 
-input[type=file] {
-    padding: 8px;
+
+/* Красивый выбор MP3-файла */
+
+input[type="file"] {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    padding: 9px;
+    margin: 10px 0;
+    border: 1px solid #294363;
+    border-radius: 10px;
+    background: #101d32;
+    color: #a9bdd8;
+    font-size: 12px;
+    overflow: hidden;
+    cursor: pointer;
 }
+
+input[type="file"]::file-selector-button {
+    margin-right: 10px;
+    padding: 9px 12px;
+    border: 0;
+    border-radius: 7px;
+    background: #263f60;
+    color: #edf5ff;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background .2s;
+}
+
+input[type="file"]::file-selector-button:hover {
+    background: #2585ff;
+}
+
 
 input[type=range] {
     accent-color: var(--blue);
@@ -891,5 +923,158 @@ footer {
 
     .queue-item .track-actions button {
         flex: 1;
+    }
+}
+
+
+/* =====================================
+   MINIMAL FLOATING SCROLLBAR
+===================================== */
+
+* {
+    scrollbar-width: thin;
+    scrollbar-color: #52647b transparent;
+}
+
+/* Основная полоса */
+::-webkit-scrollbar {
+    width: 12px;
+    height: 12px;
+}
+
+/* Прозрачная дорожка */
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+/* Тонкий плавающий ползунок */
+::-webkit-scrollbar-thumb {
+    background: rgba(160, 180, 205, 0.32);
+    background-clip: content-box;
+    border: 4px solid transparent;
+    border-radius: 100px;
+    min-height: 40px;
+}
+
+/* При наведении */
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(190, 210, 235, 0.65);
+    background-clip: content-box;
+    border: 2px solid transparent;
+}
+
+/* При нажатии */
+::-webkit-scrollbar-thumb:active {
+    background: rgba(210, 225, 245, 0.8);
+    background-clip: content-box;
+    border: 2px solid transparent;
+}
+
+/* Убираем угол пересечения полос */
+::-webkit-scrollbar-corner {
+    background: transparent;
+}
+
+/* Внутренние области */
+.chat-messages,
+.track-list,
+.proposal-list,
+.candidate-list,
+.queue-list,
+.user-list {
+    scrollbar-width: thin;
+    scrollbar-color: #52647b transparent;
+}
+/* ==========================================
+   КАСТОМНОЕ ОКНО ПОДТВЕРЖДЕНИЯ
+========================================== */
+
+#customConfirmModal {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+}
+
+.confirm-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(3, 8, 20, 0.78);
+    backdrop-filter: blur(7px);
+    animation: confirmFadeIn 0.18s ease;
+}
+
+.confirm-window {
+    width: 100%;
+    max-width: 390px;
+    padding: 27px;
+    border: 1px solid rgba(69, 213, 255, 0.22);
+    border-radius: 20px;
+    background: linear-gradient(145deg, #14233c, #0c172a);
+    box-shadow: 0 20px 70px rgba(0, 0, 0, 0.55);
+    text-align: center;
+    animation: confirmAppear 0.22s ease;
+}
+
+.confirm-icon {
+    width: 48px;
+    height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0 auto 17px;
+    border-radius: 15px;
+    background: rgba(255, 101, 125, 0.13);
+    border: 1px solid rgba(255, 101, 125, 0.3);
+    color: #ff657d;
+    font-size: 25px;
+    font-weight: 800;
+}
+
+.confirm-window h3 {
+    margin: 0 0 10px;
+    color: #edf5ff;
+    font-size: 19px;
+}
+
+.confirm-window p {
+    margin: 0;
+    color: #8297b5;
+    font-size: 14px;
+    line-height: 1.6;
+}
+
+.confirm-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 25px;
+}
+
+.confirm-actions button {
+    flex: 1;
+    min-height: 43px;
+}
+
+#customConfirmModal.closing {
+    opacity: 0;
+    transition: opacity 0.18s ease;
+}
+
+@keyframes confirmFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+
+@keyframes confirmAppear {
+    from {
+        opacity: 0;
+        transform: translateY(12px) scale(0.97);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
     }
 }

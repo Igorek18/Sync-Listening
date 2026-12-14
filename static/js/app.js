@@ -333,9 +333,79 @@ function renderUsers() {
 function kickMember(targetSid) {
     if (!currentIsOwner || !targetSid) return;
 
-    if (!confirm("Точно исключить этого участника из комнаты?")) return;
+    showConfirmModal(
+        "Исключить участника?",
+        "Участник будет удалён из комнаты и потеряет доступ к общему прослушиванию.",
+        () => {
+            socket.emit("kick_member", {
+                target_sid: targetSid
+            });
+        }
+    );
+}
 
-    socket.emit("kick_member", { target_sid: targetSid });
+
+// ==========================================
+// КРАСИВОЕ ОКНО ПОДТВЕРЖДЕНИЯ
+// ==========================================
+
+function showConfirmModal(title, description, onConfirm) {
+    // Удаляем предыдущее окно, если оно осталось
+    document.getElementById("customConfirmModal")?.remove();
+
+    const modal = document.createElement("div");
+    modal.id = "customConfirmModal";
+
+    modal.innerHTML = `
+        <div class="confirm-overlay">
+            <div class="confirm-window">
+                <div class="confirm-icon">!</div>
+
+                <h3>${title}</h3>
+
+                <p>${description}</p>
+
+                <div class="confirm-actions">
+                    <button class="secondary" id="confirmCancel">
+                        Отмена
+                    </button>
+
+                    <button class="danger" id="confirmAccept">
+                        Исключить
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+
+    document.body.appendChild(modal);
+
+    const closeModal = () => {
+        modal.classList.add("closing");
+        setTimeout(() => modal.remove(), 180);
+    };
+
+    modal.querySelector("#confirmCancel").onclick = closeModal;
+
+    modal.querySelector("#confirmAccept").onclick = () => {
+        closeModal();
+        onConfirm();
+    };
+
+    modal.querySelector(".confirm-overlay").onclick = event => {
+        if (event.target.classList.contains("confirm-overlay")) {
+            closeModal();
+        }
+    };
+
+    const escapeHandler = event => {
+        if (event.key === "Escape") {
+            closeModal();
+            document.removeEventListener("keydown", escapeHandler);
+        }
+    };
+
+    document.addEventListener("keydown", escapeHandler);
 }
 
 // ==========================================
