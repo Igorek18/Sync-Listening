@@ -5,6 +5,7 @@ const audioPlayer = document.getElementById("audioPlayer");
 const chatMessages = document.getElementById("chatMessages");
 const chatInput = document.getElementById("chatInput");
 const sendChatButton = document.getElementById("sendChatButton");
+const progressBar = document.getElementById("progressBar");
 
 let currentRoom = null;
 let currentUsername = null;
@@ -17,6 +18,7 @@ let ownerTokenRoom = null;
 let roomMembers = [];
 let votingState = { active: false, total_votes: 0, candidates: [] };
 let proposals = [];
+let playbackQueue = [];
 
 let applyingRemoteState = false;
 let applyingRemoteTimer = null;
@@ -41,16 +43,16 @@ function formatTime(seconds) {
 }
 
 function updateConnection(connected) {
-    document.getElementById("connectionStatus").textContent =
-        connected ? "Подключено к серверу" : "Нет соединения";
+    const status = document.getElementById("connectionStatus");
+    const dot = document.getElementById("connectionDot");
 
-    document.getElementById("connectionDot").classList.toggle(
-        "online", connected
-    );
-}
+    if (status) {
+        status.textContent = connected
+            ? "Подключено к серверу"
+            : "Нет соединения";
+    }
 
-function escapeText(value) {
-    return String(value ?? "");
+    if (dot) dot.classList.toggle("online", connected);
 }
 
 function updateRoomInterface() {
@@ -86,8 +88,7 @@ function updateRoomInterface() {
         "hidden", !currentIsOwner || !currentRoom
     );
 
-    document.getElementById("progressBar").disabled =
-        !(currentIsOwner && currentRoom);
+    progressBar.disabled = !(currentIsOwner && currentRoom);
 
     document.getElementById("votingOwnerControls").classList.toggle(
         "hidden", !currentIsOwner
@@ -95,6 +96,8 @@ function updateRoomInterface() {
 
     renderUsers();
     renderVoting();
+    renderQueue();
+    loadTracks();
 }
 
 // ==========================================
@@ -191,14 +194,15 @@ socket.on("room_joined", data => {
 
     socket.emit("voting_get_state");
     socket.emit("proposal_get");
+    socket.emit("queue_get");
 });
 
 function leaveRoom() {
     if (!currentRoom) return;
 
     socket.emit("leave_room");
-
     resetRoomState();
+
     setMessage("roomMessage", "Ты покинул комнату", "success");
 }
 
@@ -212,6 +216,7 @@ function resetRoomState() {
 
     roomMembers = [];
     proposals = [];
+    playbackQueue = [];
 
     votingState = {
         active: false,
@@ -234,21 +239,18 @@ function resetRoomState() {
 
     document.getElementById("currentTime").textContent = "0:00";
     document.getElementById("duration").textContent = "0:00";
-    document.getElementById("progressBar").value = 0;
+    progressBar.value = 0;
     document.getElementById("playbackStatus").textContent = "Ожидание";
 
     document.getElementById("proposalList").innerHTML =
         '<div class="empty">Пока предложений нет</div>';
 
+    renderQueue();
     updateRoomInterface();
 }
 
 socket.on("room_error", data => {
-    setMessage(
-        "roomMessage",
-        data?.message || "Ошибка комнаты",
-        "error"
-    );
+    setMessage("roomMessage", data?.message || "Ошибка комнаты", "error");
 });
 
 socket.on("kicked", data => {
@@ -312,7 +314,6 @@ function renderUsers() {
             const owner = document.createElement("span");
             owner.className = "owner-label";
             owner.textContent = "ТЫ · СОЗДАТЕЛЬ";
-
             row.appendChild(owner);
 
         } else if (currentIsOwner && member.sid) {
@@ -334,9 +335,7 @@ function kickMember(targetSid) {
 
     if (!confirm("Точно исключить этого участника из комнаты?")) return;
 
-    socket.emit("kick_member", {
-        target_sid: targetSid
-    });
+    socket.emit("kick_member", { target_sid: targetSid });
 }
 
 // ==========================================
@@ -349,18 +348,10 @@ async function copyRoomCode() {
     try {
         await navigator.clipboard.writeText(currentRoom);
 
-        setMessage(
-            "roomMessage",
-            "Код комнаты скопирован",
-            "success"
-        );
+        setMessage("roomMessage", "Код комнаты скопирован", "success");
 
     } catch {
-        setMessage(
-            "roomMessage",
-            "Не удалось скопировать код",
-            "error"
-        );
+        setMessage("roomMessage", "Не удалось скопировать код", "error");
     }
 }
 
@@ -435,17 +426,11 @@ function renderChatHistory(messages) {
 socket.on("chat_history", renderChatHistory);
 
 socket.on("new_message", message => {
-    if (currentRoom) {
-        renderChatMessage(message);
-    }
+    if (currentRoom) renderChatMessage(message);
 });
 
 socket.on("chat_error", data => {
-    setMessage(
-        "chatMessageStatus",
-        data?.message || "Ошибка отправки",
-        "error"
-    );
+    setMessage("chatMessageStatus", data?.message || "Ошибка отправки", "error");
 });
 
 function sendChatMessage() {
@@ -456,25 +441,18 @@ function sendChatMessage() {
     if (!text) return;
 
     if (text.length > 500) {
-        setMessage(
-            "chatMessageStatus",
-            "Сообщение слишком длинное",
-            "error"
-        );
+        setMessage("chatMessageStatus", "Сообщение слишком длинное", "error");
         return;
     }
 
     socket.emit("send_message", { text });
-
     chatInput.value = "";
 
     setMessage("chatMessageStatus", "");
 }
 
 chatInput.addEventListener("keydown", event => {
-    if (event.key === "Enter") {
-        sendChatMessage();
-    }
+    if (event.key === "Enter") sendChatMessage();
 });
 
 // ==========================================
@@ -484,8 +462,7 @@ chatInput.addEventListener("keydown", event => {
 async function loadTracks() {
     const container = document.getElementById("trackList");
 
-    container.innerHTML =
-        '<div class="empty">Загрузка...</div>';
+    if (!container) return;
 
     try {
         const response = await fetch("/api/tracks");
@@ -516,7 +493,6 @@ async function loadTracks() {
             actions.className = "track-actions";
 
             const listen = document.createElement("button");
-
             listen.textContent = "▶ Слушать";
             listen.className = "small";
             listen.onclick = () => playTrack(track);
@@ -525,12 +501,18 @@ async function loadTracks() {
 
             if (currentRoom) {
                 const propose = document.createElement("button");
-
                 propose.textContent = "＋ Предложить";
                 propose.className = "secondary small";
                 propose.onclick = () => proposeTrack(track.id);
 
                 actions.appendChild(propose);
+
+                const addQueue = document.createElement("button");
+                addQueue.textContent = "＋ В очередь";
+                addQueue.className = "secondary small";
+                addQueue.onclick = () => addTrackToQueue(track.id);
+
+                actions.appendChild(addQueue);
             }
 
             card.append(title, actions);
@@ -544,45 +526,149 @@ async function loadTracks() {
 
 function proposeTrack(trackId) {
     if (!currentRoom) {
-        setMessage(
-            "libraryMessage",
-            "Сначала войди в комнату",
-            "error"
-        );
+        setMessage("libraryMessage", "Сначала войди в комнату", "error");
         return;
     }
 
-    socket.emit("proposal_create", {
-        track_id: trackId
-    });
-
-    setMessage(
-        "libraryMessage",
-        "Отправляем предложение..."
-    );
+    socket.emit("proposal_create", { track_id: trackId });
+    setMessage("libraryMessage", "Отправляем предложение...");
 }
 
 socket.on("proposal_error", data => {
-    setMessage(
-        "proposalMessage",
-        data?.message || "Ошибка предложения",
-        "error"
-    );
+    setMessage("proposalMessage", data?.message || "Ошибка предложения", "error");
 });
 
 socket.on("track_upload_result", data => {
     if (data?.success) {
-        setMessage(
-            "proposalMessage",
-            data.message,
-            "success"
-        );
+        setMessage("proposalMessage", data.message, "success");
 
         document.getElementById("proposalFile").value = "";
-
         loadTracks();
     }
 });
+
+// ==========================================
+// ОЧЕРЕДЬ ВОСПРОИЗВЕДЕНИЯ
+// ==========================================
+
+function addTrackToQueue(trackId) {
+    if (!currentRoom) {
+        setMessage("libraryMessage", "Сначала войди в комнату", "error");
+        return;
+    }
+
+    socket.emit("queue_add", { track_id: trackId });
+
+    setMessage("libraryMessage", "Добавляем композицию в очередь...");
+}
+
+socket.on("queue_update", data => {
+    playbackQueue = Array.isArray(data) ? data : [];
+    renderQueue();
+});
+
+socket.on("queue_error", data => {
+    setMessage(
+        "queueMessage",
+        data?.message || "Ошибка очереди",
+        "error"
+    );
+});
+
+function renderQueue() {
+    const container = document.getElementById("queueList");
+
+    if (!container) return;
+
+    container.replaceChildren();
+
+    const count = document.getElementById("queueCount");
+    if (count) count.textContent = playbackQueue.length;
+
+    if (!currentRoom || playbackQueue.length === 0) {
+        container.innerHTML =
+            '<div class="empty queue-empty">Очередь пока пуста</div>';
+        return;
+    }
+
+    playbackQueue.forEach((track, index) => {
+        const item = document.createElement("div");
+        item.className = "queue-item";
+
+        const position = document.createElement("span");
+        position.className = "queue-position";
+        position.textContent = index + 1;
+
+        const info = document.createElement("div");
+        info.className = "queue-info";
+
+        const title = document.createElement("div");
+        title.className = "track-title";
+        title.textContent = track.title || "Без названия";
+
+        const meta = document.createElement("div");
+        meta.className = "queue-meta";
+        meta.textContent = index === 0
+            ? "Следующая композиция"
+            : "В очереди";
+
+        info.append(title, meta);
+        item.append(position, info);
+
+        if (currentIsOwner) {
+            const actions = document.createElement("div");
+            actions.className = "track-actions";
+
+            const up = document.createElement("button");
+            up.className = "secondary small";
+            up.textContent = "↑";
+            up.title = "Переместить выше";
+            up.disabled = index === 0;
+            up.onclick = () => moveQueueTrack(track.id, index - 1);
+
+            const down = document.createElement("button");
+            down.className = "secondary small";
+            down.textContent = "↓";
+            down.title = "Переместить ниже";
+            down.disabled = index === playbackQueue.length - 1;
+            down.onclick = () => moveQueueTrack(track.id, index + 1);
+
+            const remove = document.createElement("button");
+            remove.className = "danger small";
+            remove.textContent = "✕";
+            remove.title = "Удалить из очереди";
+            remove.onclick = () => removeQueueTrack(track.id);
+
+            actions.append(up, down, remove);
+            item.appendChild(actions);
+        }
+
+        container.appendChild(item);
+    });
+}
+
+function moveQueueTrack(trackId, position) {
+    if (!currentIsOwner || !currentRoom) return;
+
+    socket.emit("queue_move", {
+        track_id: trackId,
+        position
+    });
+}
+
+function removeQueueTrack(trackId) {
+    if (!currentIsOwner || !currentRoom) return;
+
+    socket.emit("queue_remove", {
+        track_id: trackId
+    });
+}
+
+function playNextFromQueue() {
+    if (!currentIsOwner || !currentRoom) return;
+
+    socket.emit("queue_play_next");
+}
 
 // ==========================================
 // ЗАГРУЗКА MP3 В КОМНАТУ
@@ -590,11 +676,7 @@ socket.on("track_upload_result", data => {
 
 async function uploadProposal() {
     if (!currentRoom) {
-        setMessage(
-            "proposalMessage",
-            "Сначала войди в комнату",
-            "error"
-        );
+        setMessage("proposalMessage", "Сначала войди в комнату", "error");
         return;
     }
 
@@ -602,37 +684,22 @@ async function uploadProposal() {
     const file = input.files[0];
 
     if (!file) {
-        setMessage(
-            "proposalMessage",
-            "Выбери MP3-файл",
-            "error"
-        );
+        setMessage("proposalMessage", "Выбери MP3-файл", "error");
         return;
     }
 
     if (!file.name.toLowerCase().endsWith(".mp3")) {
-        setMessage(
-            "proposalMessage",
-            "Можно загружать только MP3",
-            "error"
-        );
+        setMessage("proposalMessage", "Можно загружать только MP3", "error");
         return;
     }
 
     if (file.size > 30 * 1024 * 1024) {
-        setMessage(
-            "proposalMessage",
-            "Максимальный размер — 30 МБ",
-            "error"
-        );
+        setMessage("proposalMessage", "Максимальный размер — 30 МБ", "error");
         return;
     }
 
     try {
-        setMessage(
-            "proposalMessage",
-            "Загружаем файл..."
-        );
+        setMessage("proposalMessage", "Загружаем файл...");
 
         const buffer = await file.arrayBuffer();
 
@@ -641,12 +708,8 @@ async function uploadProposal() {
             content: new Uint8Array(buffer)
         });
 
-    } catch (error) {
-        setMessage(
-            "proposalMessage",
-            "Ошибка чтения файла",
-            "error"
-        );
+    } catch {
+        setMessage("proposalMessage", "Ошибка чтения файла", "error");
     }
 }
 
@@ -656,7 +719,6 @@ async function uploadProposal() {
 
 socket.on("proposals_update", data => {
     proposals = Array.isArray(data) ? data : [];
-
     renderProposals();
 });
 
@@ -697,7 +759,6 @@ function renderProposals() {
 
         const meta = document.createElement("div");
         meta.className = "proposal-meta";
-
         meta.textContent =
             "Предложил: " + (proposal.username || "Участник");
 
@@ -708,10 +769,8 @@ function renderProposals() {
             actions.className = "track-actions";
 
             const approve = document.createElement("button");
-
             approve.className = "success small";
             approve.textContent = "Одобрить";
-
             approve.onclick = () => {
                 socket.emit("proposal_approve", {
                     proposal_id: proposal.id
@@ -719,10 +778,8 @@ function renderProposals() {
             };
 
             const reject = document.createElement("button");
-
             reject.className = "danger small";
             reject.textContent = "Отклонить";
-
             reject.onclick = () => {
                 socket.emit("proposal_reject", {
                     proposal_id: proposal.id
@@ -752,11 +809,7 @@ socket.on("voting_update", data => {
 });
 
 socket.on("voting_error", data => {
-    setMessage(
-        "votingMessage",
-        data?.message || "Ошибка голосования",
-        "error"
-    );
+    setMessage("votingMessage", data?.message || "Ошибка голосования", "error");
 });
 
 function renderVoting() {
@@ -772,9 +825,7 @@ function renderVoting() {
 
     const status = document.getElementById("votingStatus");
 
-    status.textContent =
-        active ? "Идёт голосование" : "Завершено";
-
+    status.textContent = active ? "Идёт голосование" : "Завершено";
     status.classList.toggle("online", active);
 
     document.getElementById("votingInfo").textContent =
@@ -788,8 +839,7 @@ function renderVoting() {
     document.getElementById("startVotingButton").disabled =
         active || candidates.length === 0;
 
-    document.getElementById("closeVotingButton").disabled =
-        !active;
+    document.getElementById("closeVotingButton").disabled = !active;
 
     if (!candidates.length) {
         container.innerHTML =
@@ -835,10 +885,8 @@ function renderVoting() {
 
         if (active && currentRoom) {
             const vote = document.createElement("button");
-
             vote.className = "small";
             vote.textContent = "Голосовать";
-
             vote.onclick = () => {
                 socket.emit("voting_vote", {
                     track_id: candidate.track_id
@@ -850,7 +898,6 @@ function renderVoting() {
 
         if (currentIsOwner) {
             const play = document.createElement("button");
-
             play.className = "success small";
             play.textContent = "▶ Включить";
 
@@ -863,7 +910,6 @@ function renderVoting() {
             actions.appendChild(play);
 
             const remove = document.createElement("button");
-
             remove.className = "danger small";
             remove.textContent = "Убрать";
 
@@ -887,22 +933,16 @@ function renderVoting() {
 }
 
 function startVoting() {
-    if (currentIsOwner) {
-        socket.emit("voting_start");
-    }
+    if (currentIsOwner) socket.emit("voting_start");
 }
 
 function closeVoting() {
-    if (currentIsOwner) {
-        socket.emit("voting_close");
-    }
+    if (currentIsOwner) socket.emit("voting_close");
 }
 
 // ==========================================
 // ПЛЕЕР
 // ==========================================
-
-const progressBar = document.getElementById("progressBar");
 
 function updateProgress() {
     const duration = audioPlayer.duration || 0;
@@ -916,10 +956,7 @@ function updateProgress() {
 
     progressBar.max = duration || 100;
 
-    progressBar.value = Math.min(
-        current,
-        duration || 100
-    );
+    progressBar.value = Math.min(current, duration || 100);
 }
 
 audioPlayer.addEventListener("timeupdate", updateProgress);
@@ -986,7 +1023,6 @@ function togglePlayback() {
             document.getElementById("playbackStatus").textContent =
                 "Не удалось запустить";
         });
-
     } else {
         audioPlayer.pause();
     }
@@ -1013,7 +1049,6 @@ progressBar.addEventListener("change", () => {
     if (!currentIsOwner || !currentRoom) return;
 
     audioPlayer.currentTime = Number(progressBar.value);
-
     sendPlayback("seek");
 });
 
@@ -1021,13 +1056,9 @@ async function applyPlayback(data) {
     if (!data || !data.track_url) return;
 
     applyingRemoteState = true;
-
     clearTimeout(applyingRemoteTimer);
 
-    const position = Math.max(
-        0,
-        Number(data.position) || 0
-    );
+    const position = Math.max(0, Number(data.position) || 0);
 
     const isPlaying =
         data.playing === true || data.playing === "true";
@@ -1041,6 +1072,9 @@ async function applyPlayback(data) {
 
     document.getElementById("currentTrack").textContent =
         data.track_title || "Без названия";
+
+    document.getElementById("playerHint").textContent =
+        "Сейчас играет";
 
     try {
         if (audioPlayer.src !== trackUrl) {
@@ -1077,12 +1111,10 @@ async function applyPlayback(data) {
         if (isPlaying) {
             try {
                 await audioPlayer.play();
-
             } catch {
                 document.getElementById("playbackStatus").textContent =
                     "Нажми на страницу, чтобы разрешить воспроизведение";
             }
-
         } else {
             audioPlayer.pause();
         }
@@ -1100,9 +1132,19 @@ async function applyPlayback(data) {
 }
 
 socket.on("playback_changed", data => {
-    if (currentIsOwner) return;
-
+    // Обрабатываем событие и у создателя, и у участников.
+    // Это необходимо для переключения трека через очередь.
     applyPlayback(data);
+});
+
+// ==========================================
+// ЗАВЕРШЕНИЕ ТРЕКА
+// ==========================================
+
+audioPlayer.addEventListener("ended", () => {
+    if (currentRoom && currentIsOwner && playbackQueue.length > 0) {
+        playNextFromQueue();
+    }
 });
 
 // ==========================================

@@ -1,3 +1,4 @@
+
 :root {
     --bg: #080e1c;
     --panel: #101b30;
@@ -586,6 +587,119 @@ input[type=range] {
     color: var(--muted);
 }
 
+/* ОЧЕРЕДЬ ВОСПРОИЗВЕДЕНИЯ */
+
+.queue-panel {
+    position: relative;
+    overflow: hidden;
+}
+
+.queue-panel::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--blue), var(--cyan));
+}
+
+.queue-list {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    margin-top: 13px;
+}
+
+.queue-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    padding: 11px;
+    border: 1px solid #263e5e;
+    border-radius: 10px;
+    background: linear-gradient(120deg, #172b49, #12223a);
+    transition: border-color .2s, background .2s;
+}
+
+.queue-item:hover {
+    border-color: #347ac1;
+    background: #1a3152;
+}
+
+.queue-position {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 27px;
+    height: 27px;
+    border-radius: 8px;
+    background: #203d63;
+    color: var(--cyan);
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.queue-meta {
+    flex: 1;
+    min-width: 0;
+}
+
+.queue-meta .track-title {
+    display: block;
+    overflow-wrap: anywhere;
+    line-height: 1.4;
+}
+
+.queue-meta .proposal-meta {
+    margin-top: 4px;
+}
+
+.queue-item .track-actions {
+    margin: 0;
+    flex-shrink: 0;
+    gap: 4px;
+}
+
+.queue-item .track-actions button {
+    flex: 0 0 auto;
+    min-width: 30px;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+
+.queue-controls {
+    display: flex;
+    margin-top: 13px;
+}
+
+.queue-next-button {
+    width: 100%;
+    background: linear-gradient(100deg, var(--blue2), var(--blue));
+    box-shadow: 0 4px 15px #2585ff30;
+}
+
+.queue-next-button:hover {
+    background: linear-gradient(100deg, #2585ff, #36baff);
+}
+
+.queue-hint {
+    margin-top: 10px;
+    text-align: center;
+}
+
+.queue-list .empty {
+    padding: 18px 10px;
+    border: 1px dashed #294363;
+    border-radius: 10px;
+    background: #0d1a2d;
+    line-height: 1.5;
+}
+
+/* НИЖНИЙ ПЛЕЕР */
+
 .player-bar {
     position: fixed;
     bottom: 0;
@@ -677,6 +791,8 @@ footer {
     font-size: 11px;
 }
 
+/* АДАПТИВНОСТЬ */
+
 @media (max-width: 1100px) {
     .workspace {
         grid-template-columns: 210px minmax(300px, 1fr);
@@ -686,6 +802,7 @@ footer {
         grid-column: 1 / -1;
         display: grid;
         grid-template-columns: 1fr 1fr;
+        align-items: start;
     }
 }
 
@@ -740,6 +857,14 @@ footer {
     .connection {
         font-size: 10px;
     }
+
+    .queue-item {
+        flex-wrap: wrap;
+    }
+
+    .queue-item .track-actions {
+        margin-left: 37px;
+    }
 }
 
 @media (max-width: 420px) {
@@ -757,5 +882,14 @@ footer {
 
     .player-track {
         text-align: center;
+    }
+
+    .queue-item .track-actions {
+        width: 100%;
+        margin-left: 0;
+    }
+
+    .queue-item .track-actions button {
+        flex: 1;
     }
 }

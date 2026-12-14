@@ -15,6 +15,7 @@ from backend.routes.rooms import router as rooms_router
 from backend.routes.voting import router as voting_router
 
 from backend.socket_events import sio
+import backend.queue_events
 
 
 # ==========================================

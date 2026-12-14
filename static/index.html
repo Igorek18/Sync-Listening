@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -147,6 +148,7 @@
         <!-- ПРАВАЯ КОЛОНКА -->
         <aside class="column right-column">
 
+            <!-- ПРЕДЛОЖЕНИЯ -->
             <section class="panel">
                 <div class="panel-heading">
                     <h3>Предложить музыку</h3>
@@ -180,6 +182,41 @@
                 </div>
             </section>
 
+            <!-- ОЧЕРЕДЬ ВОСПРОИЗВЕДЕНИЯ -->
+            <section class="panel queue-panel">
+                <div class="panel-heading">
+                    <h3>Очередь воспроизведения</h3>
+                    <span id="queueCount">0</span>
+                </div>
+
+                <p class="section-note">
+                    Участники могут добавлять композиции в очередь.
+                    Создатель комнаты управляет порядком воспроизведения.
+                </p>
+
+                <div id="queueList" class="queue-list">
+                    <div class="empty">
+                        Очередь пока пуста. Добавь композицию из библиотеки.
+                    </div>
+                </div>
+
+                <div class="queue-controls">
+                    <button
+                        class="queue-next-button"
+                        onclick="playNextFromQueue()"
+                    >
+                        ▶ Следующий трек
+                    </button>
+                </div>
+
+                <div id="queueMessage" class="message"></div>
+
+                <div class="section-note queue-hint">
+                    Создатель комнаты может менять порядок композиций и удалять их из очереди.
+                </div>
+            </section>
+
+            <!-- ГОЛОСОВАНИЕ -->
             <section class="panel">
                 <div class="panel-heading">
                     <h3>Голосование</h3>
