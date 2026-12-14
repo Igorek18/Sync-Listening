@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -6,732 +5,260 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Sync-Listening</title>
 
+    <link rel="stylesheet" href="/static/css/style.css">
     <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
-
-    <style>
-        * {
-            box-sizing: border-box;
-        }
-
-        body {
-            margin: 0;
-            min-height: 100vh;
-            background: #101116;
-            color: white;
-            font-family: Arial, sans-serif;
-        }
-
-        .container {
-            max-width: 900px;
-            margin: 40px auto;
-            padding: 20px;
-        }
-
-        header {
-            margin-bottom: 30px;
-        }
-
-        h1 {
-            color: #9b8cff;
-            font-size: 36px;
-            margin-bottom: 8px;
-        }
-
-        .subtitle {
-            color: #999;
-        }
-
-        .panel {
-            background: #1c1d25;
-            border: 1px solid #30313d;
-            border-radius: 14px;
-            padding: 22px;
-            margin-bottom: 20px;
-        }
-
-        h2 {
-            font-size: 21px;
-            margin-top: 0;
-        }
-
-        h3 {
-            color: #c5baff;
-        }
-
-        input {
-            background: #292a35;
-            color: white;
-            border: 1px solid #414250;
-            border-radius: 8px;
-            padding: 12px;
-            font-size: 14px;
-            width: 100%;
-            margin: 8px 0;
-            outline: none;
-        }
-
-        input:focus {
-            border-color: #927fff;
-        }
-
-        input[type="file"] {
-            border: none;
-            padding-left: 0;
-        }
-
-        button {
-            background: #7662e8;
-            color: white;
-            border: none;
-            border-radius: 8px;
-            padding: 11px 18px;
-            cursor: pointer;
-            font-size: 14px;
-            margin-top: 8px;
-            transition: 0.2s;
-        }
-
-        button:hover {
-            background: #927fff;
-        }
-
-        button.secondary {
-            background: #363744;
-        }
-
-        button.secondary:hover {
-            background: #4a4b5b;
-        }
-
-        button.danger {
-            background: #a83f4c;
-        }
-
-        button.danger:hover {
-            background: #c54c5a;
-        }
-
-        .track {
-            background: #292a35;
-            border-radius: 9px;
-            padding: 15px;
-            margin-top: 10px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 12px;
-        }
-
-        .track-name {
-            overflow-wrap: anywhere;
-        }
-
-        .track button {
-            flex-shrink: 0;
-        }
-
-        audio {
-            width: 100%;
-            margin-top: 15px;
-        }
-
-        .message {
-            color: #a99aff;
-            margin-top: 12px;
-            min-height: 18px;
-        }
-
-        .error {
-            color: #ff7777;
-        }
-
-        .success {
-            color: #72d69a;
-        }
-
-        .room-info {
-            background: #292a35;
-            border-radius: 10px;
-            padding: 15px;
-            margin-top: 18px;
-        }
-
-        .room-code {
-            font-size: 25px;
-            font-weight: bold;
-            color: #a99aff;
-            letter-spacing: 3px;
-            margin: 10px 0;
-        }
-
-        .user-item {
-            background: #292a35;
-            padding: 11px;
-            border-radius: 8px;
-            margin-top: 8px;
-        }
-
-        .hidden {
-            display: none;
-        }
-
-        .status {
-            display: inline-block;
-            padding: 6px 10px;
-            border-radius: 20px;
-            background: #363744;
-            color: #aaa;
-            font-size: 12px;
-        }
-
-        .status.online {
-            color: #72d69a;
-            background: #20372d;
-        }
-
-        footer {
-            color: #666;
-            text-align: center;
-            margin-top: 35px;
-            font-size: 13px;
-        }
-
-        @media (max-width: 600px) {
-            .container {
-                margin: 15px auto;
-                padding: 12px;
-            }
-
-            h1 {
-                font-size: 29px;
-            }
-
-            .track {
-                align-items: flex-start;
-                flex-direction: column;
-            }
-
-            .track button {
-                width: 100%;
-            }
-        }
-    </style>
+    <script src="/static/js/app.js" defer></script>
 </head>
 
 <body>
 
-<div class="container">
+<header class="topbar">
+    <div class="brand">
+        <div class="brand-icon">♫</div>
+        <div>
+            <h1>Sync-Listening</h1>
+            <p>Музыка объединяет</p>
+        </div>
+    </div>
 
-    <header>
-        <h1>Sync-Listening</h1>
-        <p class="subtitle">
-            Совместное прослушивание музыки в реальном времени
-        </p>
-        <span class="status" id="connectionStatus">
-            Подключение...
-        </span>
-    </header>
+    <div class="connection">
+        <span class="dot" id="connectionDot"></span>
+        <span id="connectionStatus">Подключение...</span>
+    </div>
+</header>
 
+<main class="page">
 
-    <!-- Загрузка музыки -->
-    <section class="panel">
-
-        <h2>Загрузка музыки</h2>
-
-        <p class="subtitle">
-            Выбери MP3-файл для добавления в библиотеку
-        </p>
-
-        <input
-            type="file"
-            id="musicFile"
-            accept=".mp3,audio/mpeg"
-        >
-
-        <button onclick="uploadMusic()">
-            Загрузить композицию
-        </button>
-
-        <div class="message" id="uploadMessage"></div>
-
-    </section>
-
-
-    <!-- Музыкальная библиотека -->
-    <section class="panel">
-
-        <h2>Музыкальная библиотека</h2>
-
-        <div id="trackList">
-            Загрузка композиций...
+    <div class="welcome">
+        <div>
+            <h2>Музыкальная комната</h2>
+            <p>Слушайте музыку вместе, общайтесь и выбирайте следующие композиции.</p>
         </div>
 
-        <button class="secondary" onclick="loadTracks()">
-            Обновить библиотеку
-        </button>
+        <div class="room-badge">
+            Комната <strong id="headerRoomCode">НЕ ПОДКЛЮЧЕНА</strong>
+        </div>
+    </div>
 
-    </section>
+    <div class="workspace">
 
+        <!-- ЛЕВАЯ КОЛОНКА -->
+        <aside class="column">
 
-    <!-- Музыкальные комнаты -->
-    <section class="panel">
+            <section class="panel">
+                <div class="panel-heading">
+                    <h3>Твоя комната</h3>
+                    <span id="roomStatus" class="status">Не подключён</span>
+                </div>
 
-        <h2>Музыкальные комнаты</h2>
+                <div id="roomSetup" class="room-setup">
+                    <input id="username" maxlength="30" placeholder="Твоё имя">
+                    <button onclick="createRoom()">＋ Создать комнату</button>
 
-        <p class="subtitle">
-            Создай комнату или подключись к существующей
-        </p>
+                    <div class="muted" style="text-align:center">
+                        или подключись к существующей
+                    </div>
 
-        <input
-            type="text"
-            id="username"
-            placeholder="Введи своё имя"
-            maxlength="30"
-        >
+                    <input id="roomCodeInput" maxlength="6" placeholder="Код комнаты">
+                    <button class="secondary" onclick="joinRoom()">Подключиться</button>
+                </div>
 
-        <button onclick="createRoom()">
-            Создать комнату
-        </button>
+                <div id="roomConnected" class="hidden">
+                    <div class="room-code-display" id="roomTitle">------</div>
 
-        <div style="margin-top: 20px;">
-            <input
-                type="text"
-                id="roomCode"
-                placeholder="Введи код комнаты"
-                maxlength="6"
-            >
+                    <div class="action-row">
+                        <button class="secondary small" onclick="copyRoomCode()">
+                            Копировать код
+                        </button>
+                        <button class="danger small" onclick="leaveRoom()">
+                            Выйти
+                        </button>
+                    </div>
 
-            <button onclick="joinRoom()">
-                Подключиться к комнате
-            </button>
+                    <div class="role-text" id="roomRole"></div>
+                </div>
+
+                <div id="roomMessage" class="message"></div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-heading">
+                    <h3>Участники</h3>
+                    <span id="userCount">0</span>
+                </div>
+
+                <div id="roomUsers" class="user-list">
+                    <div class="empty">Сначала войди в комнату</div>
+                </div>
+            </section>
+
+        </aside>
+
+        <!-- ЦЕНТРАЛЬНАЯ КОЛОНКА -->
+        <section class="column">
+
+            <section class="panel chat-panel">
+                <div class="chat-header">
+                    <h3>Общий чат</h3>
+                    <span class="status online">В реальном времени</span>
+                </div>
+
+                <div id="chatMessages" class="chat-messages">
+                    <div class="empty">
+                        Подключись к комнате, чтобы начать общение.
+                    </div>
+                </div>
+
+                <div class="chat-compose">
+                    <input
+                        id="chatInput"
+                        maxlength="500"
+                        placeholder="Напиши сообщение..."
+                        disabled
+                    >
+
+                    <button id="sendChatButton" onclick="sendChatMessage()" disabled>
+                        Отправить
+                    </button>
+                </div>
+
+                <div id="chatMessageStatus" class="message" style="padding:0 13px 10px"></div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-heading">
+                    <h3>Музыкальная библиотека</h3>
+                    <button class="secondary small" onclick="loadTracks()">Обновить</button>
+                </div>
+
+                <div id="trackList" class="track-list">
+                    <div class="empty">Загрузка композиций...</div>
+                </div>
+
+                <div class="section-note" style="margin-top:12px">
+                    Можно слушать композиции вне комнаты или предложить их создателю комнаты.
+                </div>
+
+                <div id="libraryMessage" class="message"></div>
+            </section>
+
+        </section>
+
+        <!-- ПРАВАЯ КОЛОНКА -->
+        <aside class="column right-column">
+
+            <section class="panel">
+                <div class="panel-heading">
+                    <h3>Предложить музыку</h3>
+                    <span>MP3</span>
+                </div>
+
+                <p class="section-note">
+                    Выбери композицию из библиотеки или загрузи собственный MP3-файл.
+                    Предложение появится у создателя комнаты.
+                </p>
+
+                <div class="upload-box">
+                    <p>Загрузить MP3 в комнату</p>
+
+                    <input type="file" id="proposalFile" accept=".mp3,audio/mpeg">
+
+                    <button class="secondary" style="width:100%" onclick="uploadProposal()">
+                        Загрузить и предложить
+                    </button>
+                </div>
+
+                <div id="proposalMessage" class="message"></div>
+
+                <div class="panel-heading" style="margin-top:18px">
+                    <h3>Предложения участников</h3>
+                    <span id="proposalCount">0</span>
+                </div>
+
+                <div id="proposalList" class="proposal-list">
+                    <div class="empty">Пока предложений нет</div>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="panel-heading">
+                    <h3>Голосование</h3>
+                    <span id="votingStatus" class="status">Не начато</span>
+                </div>
+
+                <div id="votingInfo" class="section-note">
+                    Создатель комнаты одобряет предложения и запускает голосование.
+                </div>
+
+                <div id="candidateList" class="candidate-list" style="margin-top:12px">
+                    <div class="empty">Пока нет композиций для голосования</div>
+                </div>
+
+                <div id="votingOwnerControls" class="hidden" style="margin-top:13px">
+                    <div class="action-row">
+                        <button id="startVotingButton" onclick="startVoting()">Начать</button>
+                        <button id="closeVotingButton" class="danger" onclick="closeVoting()">
+                            Завершить
+                        </button>
+                    </div>
+                </div>
+
+                <div id="votingMessage" class="message"></div>
+            </section>
+
+        </aside>
+
+    </div>
+
+    <footer>Sync-Listening © 2026</footer>
+
+</main>
+
+<!-- НИЖНИЙ ПЛЕЕР -->
+<div class="player-bar">
+    <div class="player-inner">
+
+        <div class="player-track">
+            <strong id="currentTrack">Композиция не выбрана</strong>
+            <span id="playerRole">Ожидание музыки</span>
         </div>
 
-        <div class="message" id="roomMessage"></div>
+        <div class="player-center">
+            <div class="player-buttons">
+                <button
+                    id="playPauseButton"
+                    class="play-button hidden"
+                    onclick="togglePlayback()"
+                >▶</button>
 
-        <div id="roomInfo" class="room-info hidden">
+                <span id="playbackStatus" class="muted">Ожидание</span>
+            </div>
 
-            <h3>Текущая комната</h3>
+            <div class="progress-line">
+                <span id="currentTime">0:00</span>
 
-            <div class="room-code" id="roomTitle"></div>
+                <input
+                    type="range"
+                    id="progressBar"
+                    min="0"
+                    max="100"
+                    value="0"
+                    step="0.1"
+                    disabled
+                >
 
-            <p>Участники комнаты:</p>
-
-            <div id="roomUsers"></div>
-
-            <button class="secondary" onclick="copyRoomCode()">
-                Скопировать код
-            </button>
-
-            <button class="danger" onclick="leaveRoom()">
-                Покинуть комнату
-            </button>
-
+                <span id="duration">0:00</span>
+            </div>
         </div>
 
-    </section>
-
-
-    <!-- Плеер -->
-    <section class="panel">
-
-        <h2>Музыкальный плеер</h2>
-
-        <div id="currentTrack" class="subtitle">
-            Композиция не выбрана
+        <div class="player-right">
+            <span id="playerHint">Выбери композицию</span>
         </div>
 
-        <audio id="audioPlayer" controls>
-            Твой браузер не поддерживает аудиоплеер.
-        </audio>
-
-    </section>
-
-
-    <footer>
-        Sync-Listening © 2026
-    </footer>
-
+    </div>
 </div>
 
-
-<script>
-
-    // Элементы страницы
-
-    const audioPlayer = document.getElementById("audioPlayer");
-
-    const trackList = document.getElementById("trackList");
-
-    const uploadMessage = document.getElementById("uploadMessage");
-
-    const roomMessage = document.getElementById("roomMessage");
-
-    const roomInfo = document.getElementById("roomInfo");
-
-    const connectionStatus = document.getElementById("connectionStatus");
-
-
-    // Текущее состояние пользователя
-
-    let currentRoom = null;
-
-    let currentUsername = null;
-
-
-    // Подключение Socket.IO
-
-    const socket = io();
-
-
-    socket.on("connect", () => {
-        connectionStatus.textContent = "Подключено";
-        connectionStatus.classList.add("online");
-    });
-
-
-    socket.on("disconnect", () => {
-        connectionStatus.textContent = "Нет подключения";
-        connectionStatus.classList.remove("online");
-    });
-
-
-    // Загрузка музыки
-
-    async function uploadMusic() {
-
-        const fileInput = document.getElementById("musicFile");
-
-        const file = fileInput.files[0];
-
-        if (!file) {
-            uploadMessage.textContent = "Выбери MP3-файл";
-            uploadMessage.className = "message error";
-            return;
-        }
-
-        const formData = new FormData();
-
-        formData.append("file", file);
-
-        uploadMessage.textContent = "Загрузка...";
-        uploadMessage.className = "message";
-
-        try {
-
-            const response = await fetch("/api/tracks", {
-                method: "POST",
-                body: formData
-            });
-
-            const result = await response.json();
-
-            if (!response.ok) {
-                throw new Error(result.detail || "Ошибка загрузки");
-            }
-
-            uploadMessage.textContent =
-                "Композиция успешно загружена!";
-
-            uploadMessage.className = "message success";
-
-            fileInput.value = "";
-
-            await loadTracks();
-
-        } catch (error) {
-
-            uploadMessage.textContent = error.message;
-
-            uploadMessage.className = "message error";
-
-        }
-
-    }
-
-
-    // Получение музыкальной библиотеки
-
-    async function loadTracks() {
-
-        try {
-
-            const response = await fetch("/api/tracks");
-
-            if (!response.ok) {
-                throw new Error("Не удалось загрузить библиотеку");
-            }
-
-            const tracks = await response.json();
-
-            trackList.innerHTML = "";
-
-            if (tracks.length === 0) {
-
-                trackList.textContent =
-                    "Музыкальная библиотека пока пуста";
-
-                return;
-
-            }
-
-            tracks.forEach(track => {
-
-                const item = document.createElement("div");
-
-                item.className = "track";
-
-                const name = document.createElement("span");
-
-                name.className = "track-name";
-
-                name.textContent = track.title;
-
-                const button = document.createElement("button");
-
-                button.textContent = "Слушать";
-
-                button.onclick = () => playTrack(track);
-
-                item.appendChild(name);
-
-                item.appendChild(button);
-
-                trackList.appendChild(item);
-
-            });
-
-        } catch (error) {
-
-            trackList.textContent = error.message;
-
-        }
-
-    }
-
-
-    // Воспроизведение композиции
-
-    function playTrack(track) {
-
-        audioPlayer.src = track.url;
-
-        document.getElementById("currentTrack").textContent =
-            "Сейчас играет: " + track.title;
-
-        audioPlayer.play().catch(() => {
-            console.log("Для воспроизведения нажми кнопку Play");
-        });
-
-    }
-
-
-    // Создание комнаты
-
-    async function createRoom() {
-
-        const username =
-            document.getElementById("username").value.trim();
-
-        if (!username) {
-
-            roomMessage.textContent = "Сначала введи своё имя";
-
-            roomMessage.className = "message error";
-
-            return;
-
-        }
-
-        try {
-
-            const response = await fetch("/api/rooms", {
-                method: "POST"
-            });
-
-            const result = await response.json();
-
-            if (!response.ok) {
-                throw new Error(result.detail || "Ошибка создания комнаты");
-            }
-
-            document.getElementById("roomCode").value = result.code;
-
-            roomMessage.textContent =
-                "Комната создана. Подключаемся...";
-
-            roomMessage.className = "message success";
-
-            joinRoom();
-
-        } catch (error) {
-
-            roomMessage.textContent = error.message;
-
-            roomMessage.className = "message error";
-
-        }
-
-    }
-
-
-    // Подключение к комнате
-
-    function joinRoom() {
-
-        const code =
-            document.getElementById("roomCode").value.trim().toUpperCase();
-
-        const username =
-            document.getElementById("username").value.trim();
-
-        if (!username) {
-
-            roomMessage.textContent = "Введи своё имя";
-
-            roomMessage.className = "message error";
-
-            return;
-
-        }
-
-        if (!code) {
-
-            roomMessage.textContent = "Введи код комнаты";
-
-            roomMessage.className = "message error";
-
-            return;
-
-        }
-
-        if (!socket.connected) {
-
-            roomMessage.textContent = "Нет подключения к серверу";
-
-            roomMessage.className = "message error";
-
-            return;
-
-        }
-
-        currentUsername = username;
-
-        socket.emit("join_room", {
-            code: code,
-            username: username
-        });
-
-    }
-
-
-    // Успешное подключение к комнате
-
-    socket.on("room_joined", data => {
-
-        currentRoom = data.code;
-
-        roomInfo.classList.remove("hidden");
-
-        document.getElementById("roomTitle").textContent = data.code;
-
-        roomMessage.textContent =
-            "Ты успешно подключился к комнате!";
-
-        roomMessage.className = "message success";
-
-    });
-
-
-    // Обновление участников
-
-    socket.on("room_users", users => {
-
-        const container = document.getElementById("roomUsers");
-
-        container.innerHTML = "";
-
-        users.forEach(username => {
-
-            const user = document.createElement("div");
-
-            user.className = "user-item";
-
-            user.textContent = "● " + username;
-
-            container.appendChild(user);
-
-        });
-
-    });
-
-
-    // Ошибки комнаты
-
-    socket.on("room_error", data => {
-
-        roomMessage.textContent = data.message;
-
-        roomMessage.className = "message error";
-
-    });
-
-
-    // Копирование кода комнаты
-
-    async function copyRoomCode() {
-
-        if (!currentRoom) {
-            return;
-        }
-
-        try {
-
-            await navigator.clipboard.writeText(currentRoom);
-
-            roomMessage.textContent = "Код комнаты скопирован!";
-
-            roomMessage.className = "message success";
-
-        } catch (error) {
-
-            roomMessage.textContent =
-                "Не удалось скопировать код. Скопируй его вручную.";
-
-        }
-
-    }
-
-
-    // Выход из комнаты
-
-    function leaveRoom() {
-
-        if (!currentRoom) {
-            return;
-        }
-
-        socket.emit("leave_room");
-
-        currentRoom = null;
-
-        roomInfo.classList.add("hidden");
-
-        document.getElementById("roomTitle").textContent = "";
-
-        document.getElementById("roomUsers").innerHTML = "";
-
-        roomMessage.textContent = "Ты покинул комнату";
-
-        roomMessage.className = "message success";
-
-    }
-
-
-    // Загружаем библиотеку при открытии страницы
-
-    loadTracks();
-
-</script>
+<audio id="audioPlayer" preload="metadata"></audio>
 
 </body>
 </html>
