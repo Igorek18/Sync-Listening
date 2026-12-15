@@ -7,16 +7,19 @@
     <title>Sync-Listening</title>
 
     <link rel="icon" type="image/png" href="/static/favicon.png?v=2">
-    <link rel="stylesheet" href="/static/css/style.css">
-    <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
-    <script src="/static/js/app.js" defer></script>
+    <link rel="stylesheet" href="/static/css/style.css?v=5">
+
+    <script defer src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+<script defer src="/static/js/app.js?v=6"></script>
 </head>
 
 <body>
 
 <header class="topbar">
     <div class="brand">
-        <div class="brand-icon">♫</div>
+        <div class="brand-icon">
+            <img src="/static/favicon.png?v=2" alt="Sync-Listening">
+        </div>
         <div>
             <h1>Sync-Listening</h1>
             <p>Музыка объединяет</p>
@@ -44,7 +47,6 @@
 
     <div class="workspace">
 
-        <!-- ЛЕВАЯ КОЛОНКА -->
         <aside class="column">
 
             <section class="panel">
@@ -69,12 +71,8 @@
                     <div class="room-code-display" id="roomTitle">------</div>
 
                     <div class="action-row">
-                        <button class="secondary small" onclick="copyRoomCode()">
-                            Копировать код
-                        </button>
-                        <button class="danger small" onclick="leaveRoom()">
-                            Выйти
-                        </button>
+                        <button class="secondary small" onclick="copyRoomCode()">Копировать код</button>
+                        <button class="danger small" onclick="leaveRoom()">Выйти</button>
                     </div>
 
                     <div class="role-text" id="roomRole"></div>
@@ -96,7 +94,6 @@
 
         </aside>
 
-        <!-- ЦЕНТРАЛЬНАЯ КОЛОНКА -->
         <section class="column">
 
             <section class="panel chat-panel">
@@ -106,22 +103,12 @@
                 </div>
 
                 <div id="chatMessages" class="chat-messages">
-                    <div class="empty">
-                        Подключись к комнате, чтобы начать общение.
-                    </div>
+                    <div class="empty">Подключись к комнате, чтобы начать общение.</div>
                 </div>
 
                 <div class="chat-compose">
-                    <input
-                        id="chatInput"
-                        maxlength="500"
-                        placeholder="Напиши сообщение..."
-                        disabled
-                    >
-
-                    <button id="sendChatButton" onclick="sendChatMessage()" disabled>
-                        Отправить
-                    </button>
+                    <input id="chatInput" maxlength="500" placeholder="Напиши сообщение..." disabled>
+                    <button id="sendChatButton" onclick="sendChatMessage()" disabled>Отправить</button>
                 </div>
 
                 <div id="chatMessageStatus" class="message" style="padding:0 13px 10px"></div>
@@ -146,10 +133,8 @@
 
         </section>
 
-        <!-- ПРАВАЯ КОЛОНКА -->
         <aside class="column right-column">
 
-            <!-- ПРЕДЛОЖЕНИЯ -->
             <section class="panel">
                 <div class="panel-heading">
                     <h3>Предложить музыку</h3>
@@ -163,9 +148,7 @@
 
                 <div class="upload-box">
                     <p>Загрузить MP3 в комнату</p>
-
                     <input type="file" id="proposalFile" accept=".mp3,audio/mpeg">
-
                     <button class="secondary" style="width:100%" onclick="uploadProposal()">
                         Загрузить и предложить
                     </button>
@@ -183,7 +166,6 @@
                 </div>
             </section>
 
-            <!-- ОЧЕРЕДЬ ВОСПРОИЗВЕДЕНИЯ -->
             <section class="panel queue-panel">
                 <div class="panel-heading">
                     <h3>Очередь воспроизведения</h3>
@@ -196,16 +178,11 @@
                 </p>
 
                 <div id="queueList" class="queue-list">
-                    <div class="empty">
-                        Очередь пока пуста. Добавь композицию из библиотеки.
-                    </div>
+                    <div class="empty">Очередь пока пуста. Добавь композицию из библиотеки.</div>
                 </div>
 
                 <div class="queue-controls">
-                    <button
-                        class="queue-next-button"
-                        onclick="playNextFromQueue()"
-                    >
+                    <button class="queue-next-button" onclick="playNextFromQueue()">
                         ▶ Следующий трек
                     </button>
                 </div>
@@ -217,7 +194,6 @@
                 </div>
             </section>
 
-            <!-- ГОЛОСОВАНИЕ -->
             <section class="panel">
                 <div class="panel-heading">
                     <h3>Голосование</h3>
@@ -235,9 +211,7 @@
                 <div id="votingOwnerControls" class="hidden" style="margin-top:13px">
                     <div class="action-row">
                         <button id="startVotingButton" onclick="startVoting()">Начать</button>
-                        <button id="closeVotingButton" class="danger" onclick="closeVoting()">
-                            Завершить
-                        </button>
+                        <button id="closeVotingButton" class="danger" onclick="closeVoting()">Завершить</button>
                     </div>
                 </div>
 
@@ -252,7 +226,6 @@
 
 </main>
 
-<!-- НИЖНИЙ ПЛЕЕР -->
 <div class="player-bar">
     <div class="player-inner">
 
@@ -263,28 +236,13 @@
 
         <div class="player-center">
             <div class="player-buttons">
-                <button
-                    id="playPauseButton"
-                    class="play-button hidden"
-                    onclick="togglePlayback()"
-                >▶</button>
-
+                <button id="playPauseButton" class="play-button hidden" onclick="togglePlayback()">▶</button>
                 <span id="playbackStatus" class="muted">Ожидание</span>
             </div>
 
             <div class="progress-line">
                 <span id="currentTime">0:00</span>
-
-                <input
-                    type="range"
-                    id="progressBar"
-                    min="0"
-                    max="100"
-                    value="0"
-                    step="0.1"
-                    disabled
-                >
-
+                <input type="range" id="progressBar" min="0" max="100" value="0" step="0.1" disabled>
                 <span id="duration">0:00</span>
             </div>
         </div>

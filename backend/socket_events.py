@@ -15,7 +15,13 @@ from backend.config import (
     MAX_FILE_SIZE
 )
 
-from backend.services.track_service import save_track
+from backend.services.track_service import (
+    save_track,
+    save_pending_track,
+    get_all_tracks,
+    delete_track,
+    delete_pending_track
+)
 
 from backend.services.voting_service import (
     add_candidate,
@@ -128,14 +134,12 @@ async def send_room_users(code: str):
         f"room:{code}:members"
     )
 
-    # Старый формат сохраняем для совместимости
     await sio.emit(
         "room_users",
         list(members.values()),
         room=code
     )
 
-    # Подробный формат для новых функций интерфейса
     detailed_members = [
         {
             "sid": sid,
@@ -483,10 +487,10 @@ async def playback_action(sid, data):
         f"track:{track_id}"
     )
 
-    if not track:
+    if not track or track.get("pending") == "true":
         await sio.emit(
             "room_error",
-            {"message": "Трек не найден"},
+            {"message": "Трек не найден или ещё не одобрен"},
             to=sid
         )
         return
@@ -661,8 +665,10 @@ async def track_upload_proposal(sid, data):
         )
         return
 
+    track = None
+
     try:
-        track = await save_track(
+        track = await save_pending_track(
             filename,
             content
         )
@@ -671,10 +677,13 @@ async def track_upload_proposal(sid, data):
             code,
             track["id"],
             sid,
-            username
+            username,
+            is_uploaded=True
         )
 
         if not proposal:
+            await delete_pending_track(track["id"])
+
             await sio.emit(
                 "proposal_error",
                 {"message": "Не удалось создать предложение"},
@@ -694,7 +703,7 @@ async def track_upload_proposal(sid, data):
             "track_upload_result",
             {
                 "success": True,
-                "message": "Композиция загружена и отправлена на рассмотрение",
+                "message": "Композиция отправлена на рассмотрение",
                 "track": track,
                 "proposal": proposal
             },
@@ -704,9 +713,163 @@ async def track_upload_proposal(sid, data):
     except Exception as error:
         print(f"Ошибка загрузки музыки: {error}")
 
+        if track:
+            try:
+                await delete_pending_track(track["id"])
+            except Exception as cleanup_error:
+                print(
+                    f"Ошибка удаления временного файла: {cleanup_error}"
+                )
+
         await sio.emit(
             "proposal_error",
             {"message": "Ошибка при загрузке композиции"},
+            to=sid
+        )
+
+
+# ==========================================
+# УДАЛЕНИЕ ИЗ ОБЩЕЙ МУЗЫКАЛЬНОЙ БИБЛИОТЕКИ
+# ==========================================
+
+@sio.event
+async def track_delete(sid, data):
+
+    code = await check_room_owner(sid)
+
+    if not code:
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Удалять музыку может только создатель комнаты"
+            },
+            to=sid
+        )
+        return
+
+    if not isinstance(data, dict):
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Некорректный запрос на удаление"
+            },
+            to=sid
+        )
+        return
+
+    track_id = str(data.get("track_id", "")).strip()
+
+    if not track_id:
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Не указан ID композиции"
+            },
+            to=sid
+        )
+        return
+
+    try:
+        success = await delete_track(track_id)
+
+        if not success:
+            await sio.emit(
+                "track_delete_result",
+                {
+                    "success": False,
+                    "message": "Композиция не найдена"
+                },
+                to=sid
+            )
+            return
+
+        print(f"[DELETE] Удалён трек: {track_id}")
+
+        # Сбрасываем состояние во всех комнатах,
+        # где текущий трек совпадает с удаляемым.
+        async for raw_key in redis_client.scan_iter(match="room:*"):
+
+            key = (
+                raw_key.decode("utf-8")
+                if isinstance(raw_key, bytes)
+                else str(raw_key)
+            )
+
+            room_code = key[len("room:"):]
+
+            if not room_code or ":" in room_code:
+                continue
+
+            playing_track_id = await redis_client.hget(
+                key,
+                "track_id"
+            )
+
+            if playing_track_id is None:
+                continue
+
+            if isinstance(playing_track_id, bytes):
+                playing_track_id = playing_track_id.decode("utf-8")
+
+            playing_track_id = str(playing_track_id).strip()
+
+            if playing_track_id != track_id:
+                continue
+
+            await redis_client.hset(
+                key,
+                mapping={
+                    "track_id": "",
+                    "track_url": "",
+                    "track_title": "",
+                    "playing": "false",
+                    "position": "0",
+                    "updated_at": str(time.time())
+                }
+            )
+
+            print(
+                f"[DELETE] Состояние воспроизведения сброшено "
+                f"в комнате {room_code}"
+            )
+
+        # Уведомляем все подключённые клиенты.
+        # Клиенты остановят только удаляемый трек.
+        await sio.emit(
+            "track_removed",
+            {"track_id": track_id}
+        )
+
+        tracks = await get_all_tracks()
+
+        await sio.emit(
+            "tracks_updated",
+            tracks
+        )
+
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": True,
+                "message": "Композиция удалена. Воспроизведение остановлено."
+            },
+            to=sid
+        )
+
+        print(f"[DELETE] Удаление трека {track_id} завершено")
+
+    except Exception as error:
+        print(f"[DELETE ERROR] {repr(error)}")
+
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Произошла ошибка при удалении композиции"
+            },
             to=sid
         )
 
@@ -766,6 +929,11 @@ async def proposal_approve(sid, data):
 
     await send_proposals_update(code)
     await send_voting_update(code)
+
+    await sio.emit(
+        "tracks_updated",
+        await get_all_tracks()
+    )
 
     await send_system_message(
         code,

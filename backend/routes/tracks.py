@@ -6,6 +6,7 @@ from backend.services.track_service import (
     save_track,
     get_all_tracks
 )
+from backend.socket_events import sio
 
 
 router = APIRouter(
@@ -14,13 +15,8 @@ router = APIRouter(
 )
 
 
-# ==========================================
-# ЗАГРУЗКА МУЗЫКИ
-# ==========================================
-
 @router.post("")
 async def upload_track(file: UploadFile = File(...)):
-
     if not file.filename or not file.filename.lower().endswith(".mp3"):
         raise HTTPException(
             status_code=400,
@@ -42,9 +38,11 @@ async def upload_track(file: UploadFile = File(...)):
                 detail="Файл пустой"
             )
 
-        result = await save_track(
-            original_filename=file.filename,
-            content=content
+        result = await save_track(file.filename, content)
+
+        await sio.emit(
+            "tracks_updated",
+            await get_all_tracks()
         )
 
         return result
@@ -53,11 +51,6 @@ async def upload_track(file: UploadFile = File(...)):
         await file.close()
 
 
-# ==========================================
-# ПОЛУЧЕНИЕ БИБЛИОТЕКИ
-# ==========================================
-
 @router.get("")
 async def get_tracks():
-
     return await get_all_tracks()

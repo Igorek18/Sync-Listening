@@ -23,6 +23,12 @@ let playbackQueue = [];
 let applyingRemoteState = false;
 let applyingRemoteTimer = null;
 
+// Защита от устаревших асинхронных команд воспроизведения.
+let playbackGeneration = 0;
+
+// ID удалённых композиций, которые больше нельзя запускать.
+const removedTrackIds = new Set();
+
 // ==========================================
 // УТИЛИТЫ
 // ==========================================
@@ -207,6 +213,8 @@ function leaveRoom() {
 }
 
 function resetRoomState() {
+    playbackGeneration++;
+
     currentRoom = null;
     currentIsOwner = false;
     currentTrackId = null;
@@ -230,6 +238,9 @@ function resetRoomState() {
 
     clearChat();
 
+    applyingRemoteState = true;
+    clearTimeout(applyingRemoteTimer);
+
     audioPlayer.pause();
     audioPlayer.removeAttribute("src");
     audioPlayer.load();
@@ -240,10 +251,15 @@ function resetRoomState() {
     document.getElementById("currentTime").textContent = "0:00";
     document.getElementById("duration").textContent = "0:00";
     progressBar.value = 0;
+
     document.getElementById("playbackStatus").textContent = "Ожидание";
 
     document.getElementById("proposalList").innerHTML =
         '<div class="empty">Пока предложений нет</div>';
+
+    applyingRemoteTimer = setTimeout(() => {
+        applyingRemoteState = false;
+    }, 500);
 
     renderQueue();
     updateRoomInterface();
@@ -340,17 +356,21 @@ function kickMember(targetSid) {
             socket.emit("kick_member", {
                 target_sid: targetSid
             });
-        }
+        },
+        "Исключить"
     );
 }
 
-
 // ==========================================
-// КРАСИВОЕ ОКНО ПОДТВЕРЖДЕНИЯ
+// ОКНО ПОДТВЕРЖДЕНИЯ
 // ==========================================
 
-function showConfirmModal(title, description, onConfirm) {
-    // Удаляем предыдущее окно, если оно осталось
+function showConfirmModal(
+    title,
+    description,
+    onConfirm,
+    confirmText = "Подтвердить"
+) {
     document.getElementById("customConfirmModal")?.remove();
 
     const modal = document.createElement("div");
@@ -360,9 +380,7 @@ function showConfirmModal(title, description, onConfirm) {
         <div class="confirm-overlay">
             <div class="confirm-window">
                 <div class="confirm-icon">!</div>
-
                 <h3>${title}</h3>
-
                 <p>${description}</p>
 
                 <div class="confirm-actions">
@@ -371,7 +389,7 @@ function showConfirmModal(title, description, onConfirm) {
                     </button>
 
                     <button class="danger" id="confirmAccept">
-                        Исключить
+                        ${confirmText}
                     </button>
                 </div>
             </div>
@@ -383,6 +401,7 @@ function showConfirmModal(title, description, onConfirm) {
     const closeModal = () => {
         modal.classList.add("closing");
         setTimeout(() => modal.remove(), 180);
+        document.removeEventListener("keydown", escapeHandler);
     };
 
     modal.querySelector("#confirmCancel").onclick = closeModal;
@@ -399,10 +418,7 @@ function showConfirmModal(title, description, onConfirm) {
     };
 
     const escapeHandler = event => {
-        if (event.key === "Escape") {
-            closeModal();
-            document.removeEventListener("keydown", escapeHandler);
-        }
+        if (event.key === "Escape") closeModal();
     };
 
     document.addEventListener("keydown", escapeHandler);
@@ -413,15 +429,51 @@ function showConfirmModal(title, description, onConfirm) {
 // ==========================================
 
 async function copyRoomCode() {
-    if (!currentRoom) return;
+    if (!currentRoom) {
+        setMessage("roomMessage", "Нет активной комнаты", "error");
+        return;
+    }
 
     try {
-        await navigator.clipboard.writeText(currentRoom);
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(currentRoom);
+        } else {
+            const textarea = document.createElement("textarea");
 
-        setMessage("roomMessage", "Код комнаты скопирован", "success");
+            textarea.value = currentRoom;
+            textarea.setAttribute("readonly", "");
 
-    } catch {
-        setMessage("roomMessage", "Не удалось скопировать код", "error");
+            textarea.style.position = "fixed";
+            textarea.style.left = "-9999px";
+            textarea.style.top = "0";
+
+            document.body.appendChild(textarea);
+
+            textarea.select();
+            textarea.setSelectionRange(0, textarea.value.length);
+
+            const copied = document.execCommand("copy");
+            textarea.remove();
+
+            if (!copied) {
+                throw new Error("Не удалось скопировать код");
+            }
+        }
+
+        setMessage(
+            "roomMessage",
+            "✓ Код комнаты скопирован!",
+            "success"
+        );
+
+    } catch (error) {
+        console.error("Ошибка копирования:", error);
+
+        setMessage(
+            "roomMessage",
+            "Не удалось скопировать код",
+            "error"
+        );
     }
 }
 
@@ -542,56 +594,90 @@ async function loadTracks() {
         }
 
         const tracks = await response.json();
-
-        container.replaceChildren();
-
-        if (!tracks.length) {
-            container.innerHTML =
-                '<div class="empty">Библиотека пока пуста</div>';
-            return;
-        }
-
-        tracks.forEach(track => {
-            const card = document.createElement("div");
-            card.className = "track-card";
-
-            const title = document.createElement("div");
-            title.className = "track-title";
-            title.textContent = track.title;
-
-            const actions = document.createElement("div");
-            actions.className = "track-actions";
-
-            const listen = document.createElement("button");
-            listen.textContent = "▶ Слушать";
-            listen.className = "small";
-            listen.onclick = () => playTrack(track);
-
-            actions.appendChild(listen);
-
-            if (currentRoom) {
-                const propose = document.createElement("button");
-                propose.textContent = "＋ Предложить";
-                propose.className = "secondary small";
-                propose.onclick = () => proposeTrack(track.id);
-
-                actions.appendChild(propose);
-
-                const addQueue = document.createElement("button");
-                addQueue.textContent = "＋ В очередь";
-                addQueue.className = "secondary small";
-                addQueue.onclick = () => addTrackToQueue(track.id);
-
-                actions.appendChild(addQueue);
-            }
-
-            card.append(title, actions);
-            container.appendChild(card);
-        });
+        renderTracks(tracks);
 
     } catch (error) {
         container.textContent = error.message;
     }
+}
+
+function renderTracks(tracks) {
+    const container = document.getElementById("trackList");
+
+    if (!container) return;
+
+    container.replaceChildren();
+
+    if (!tracks || tracks.length === 0) {
+        container.innerHTML =
+            '<div class="empty">Библиотека пока пуста</div>';
+        return;
+    }
+
+    tracks.forEach(track => {
+        const card = document.createElement("div");
+        card.className = "track-card";
+
+        const title = document.createElement("div");
+        title.className = "track-title";
+        title.textContent = track.title || "Без названия";
+
+        const actions = document.createElement("div");
+        actions.className = "track-actions";
+
+        const listen = document.createElement("button");
+        listen.textContent = "▶ Слушать";
+        listen.className = "small";
+        listen.onclick = () => playTrack(track);
+
+        actions.appendChild(listen);
+
+        if (currentRoom) {
+            const propose = document.createElement("button");
+            propose.textContent = "＋ Предложить";
+            propose.className = "secondary small";
+            propose.onclick = () => proposeTrack(track.id);
+
+            actions.appendChild(propose);
+
+            const addQueue = document.createElement("button");
+            addQueue.textContent = "＋ В очередь";
+            addQueue.className = "secondary small";
+            addQueue.onclick = () => addTrackToQueue(track.id);
+
+            actions.appendChild(addQueue);
+        }
+
+        if (currentRoom && currentIsOwner) {
+            const remove = document.createElement("button");
+
+            remove.textContent = "✕ Удалить";
+            remove.className = "danger small";
+
+            remove.onclick = () => {
+                showConfirmModal(
+                    "Удалить композицию?",
+                    "Композиция будет удалена из общей музыкальной библиотеки и исчезнет у всех пользователей. Это действие нельзя отменить.",
+                    () => {
+                        socket.emit("track_delete", {
+                            track_id: track.id
+                        });
+
+                        setMessage(
+                            "libraryMessage",
+                            "Отправляем запрос на удаление..."
+                        );
+                    },
+                    "Удалить"
+                );
+            };
+
+            actions.appendChild(remove);
+        }
+
+        card.append(title, actions);
+        container.appendChild(card);
+    });
 }
 
 function proposeTrack(trackId) {
@@ -601,19 +687,132 @@ function proposeTrack(trackId) {
     }
 
     socket.emit("proposal_create", { track_id: trackId });
+
     setMessage("libraryMessage", "Отправляем предложение...");
 }
 
+socket.on("tracks_updated", tracks => {
+    renderTracks(tracks);
+
+    if (Array.isArray(tracks) && currentTrackId) {
+        const trackStillExists = tracks.some(
+            track => String(track.id) === String(currentTrackId)
+        );
+
+        if (!trackStillExists) {
+            stopRemovedTrack(currentTrackId);
+        }
+    }
+});
+
+socket.on("track_delete_result", data => {
+    if (data?.success) {
+        setMessage(
+            "libraryMessage",
+            data.message || "Композиция удалена",
+            "success"
+        );
+    } else {
+        setMessage(
+            "libraryMessage",
+            data?.message || "Не удалось удалить композицию",
+            "error"
+        );
+    }
+});
+
+// ==========================================
+// УДАЛЕНИЕ ТЕКУЩЕГО ТРЕКА
+// ==========================================
+
+function stopRemovedTrack(trackId) {
+    if (trackId === undefined || trackId === null) return;
+
+    const removedId = String(trackId);
+
+    // Останавливаем только ту композицию, которая была удалена.
+    if (
+        currentTrackId !== null &&
+        String(currentTrackId) !== removedId
+    ) {
+        return;
+    }
+
+    // Запоминаем удалённый ID, чтобы старое событие
+    // playback_changed не смогло запустить его снова.
+    removedTrackIds.add(removedId);
+
+    // Отменяем все ожидающие асинхронные операции play().
+    playbackGeneration++;
+
+    applyingRemoteState = true;
+    clearTimeout(applyingRemoteTimer);
+
+    audioPlayer.pause();
+    audioPlayer.removeAttribute("src");
+    audioPlayer.load();
+
+    currentTrackId = null;
+
+    document.getElementById("currentTrack").textContent =
+        "Композиция не выбрана";
+
+    const hint = document.getElementById("playerHint");
+    if (hint) hint.textContent = "Ожидание музыки";
+
+    document.getElementById("currentTime").textContent = "0:00";
+    document.getElementById("duration").textContent = "0:00";
+
+    progressBar.value = 0;
+    progressBar.max = 100;
+
+    updatePlayButton();
+
+    document.getElementById("playbackStatus").textContent =
+        "Остановлено";
+
+    applyingRemoteTimer = setTimeout(() => {
+        applyingRemoteState = false;
+    }, 500);
+
+    console.log("[PLAYER] Удалённая композиция остановлена:", removedId);
+}
+
+socket.on("track_removed", data => {
+    if (!data || data.track_id === undefined) return;
+
+    console.log("[SOCKET] Получено событие track_removed:", data);
+
+    stopRemovedTrack(data.track_id);
+});
+
+// ==========================================
+// ОШИБКИ И ЗАГРУЗКА ПРЕДЛОЖЕНИЙ
+// ==========================================
+
 socket.on("proposal_error", data => {
-    setMessage("proposalMessage", data?.message || "Ошибка предложения", "error");
+    setMessage(
+        "proposalMessage",
+        data?.message || "Ошибка предложения",
+        "error"
+    );
 });
 
 socket.on("track_upload_result", data => {
     if (data?.success) {
         setMessage("proposalMessage", data.message, "success");
 
-        document.getElementById("proposalFile").value = "";
+        const fileInput = document.getElementById("proposalFile");
+
+        if (fileInput) fileInput.value = "";
+
         loadTracks();
+    } else {
+        setMessage(
+            "proposalMessage",
+            data?.message || "Не удалось загрузить композицию",
+            "error"
+        );
     }
 });
 
@@ -628,7 +827,6 @@ function addTrackToQueue(trackId) {
     }
 
     socket.emit("queue_add", { track_id: trackId });
-
     setMessage("libraryMessage", "Добавляем композицию в очередь...");
 }
 
@@ -638,11 +836,7 @@ socket.on("queue_update", data => {
 });
 
 socket.on("queue_error", data => {
-    setMessage(
-        "queueMessage",
-        data?.message || "Ошибка очереди",
-        "error"
-    );
+    setMessage("queueMessage", data?.message || "Ошибка очереди", "error");
 });
 
 function renderQueue() {
@@ -720,18 +914,13 @@ function renderQueue() {
 function moveQueueTrack(trackId, position) {
     if (!currentIsOwner || !currentRoom) return;
 
-    socket.emit("queue_move", {
-        track_id: trackId,
-        position
-    });
+    socket.emit("queue_move", { track_id: trackId, position });
 }
 
 function removeQueueTrack(trackId) {
     if (!currentIsOwner || !currentRoom) return;
 
-    socket.emit("queue_remove", {
-        track_id: trackId
-    });
+    socket.emit("queue_remove", { track_id: trackId });
 }
 
 function playNextFromQueue() {
@@ -1025,7 +1214,6 @@ function updateProgress() {
         formatTime(duration);
 
     progressBar.max = duration || 100;
-
     progressBar.value = Math.min(current, duration || 100);
 }
 
@@ -1064,6 +1252,20 @@ function playTrack(track) {
         );
         return;
     }
+
+    const trackId = String(track.id);
+
+    // Не разрешаем запускать композицию, удалённую ранее.
+    if (removedTrackIds.has(trackId)) {
+        setMessage(
+            "playerMessage",
+            "Эта композиция уже удалена из библиотеки",
+            "error"
+        );
+        return;
+    }
+
+    playbackGeneration++;
 
     currentTrackId = track.id;
 
@@ -1122,8 +1324,29 @@ progressBar.addEventListener("change", () => {
     sendPlayback("seek");
 });
 
+// ==========================================
+// СИНХРОНИЗАЦИЯ ВОСПРОИЗВЕДЕНИЯ
+// ==========================================
+
 async function applyPlayback(data) {
     if (!data || !data.track_url) return;
+
+    const incomingTrackId = String(data.track_id ?? "");
+
+    if (!incomingTrackId) return;
+
+    // Не принимаем запоздавшее событие для удалённого трека.
+    if (removedTrackIds.has(incomingTrackId)) {
+        console.warn(
+            "[PLAYER] Игнорируем синхронизацию удалённого трека:",
+            incomingTrackId
+        );
+        return;
+    }
+
+    // Каждая новая команда синхронизации отменяет предыдущую.
+    playbackGeneration++;
+    const myGeneration = playbackGeneration;
 
     applyingRemoteState = true;
     clearTimeout(applyingRemoteTimer);
@@ -1171,6 +1394,12 @@ async function applyPlayback(data) {
             });
         }
 
+        // Пока загружалась музыка, могла прийти команда удаления
+        // или более новая команда воспроизведения.
+        if (myGeneration !== playbackGeneration) return;
+
+        if (removedTrackIds.has(incomingTrackId)) return;
+
         if (
             audioPlayer.readyState >= 1 &&
             Math.abs(audioPlayer.currentTime - position) > 1
@@ -1181,9 +1410,21 @@ async function applyPlayback(data) {
         if (isPlaying) {
             try {
                 await audioPlayer.play();
+
+                // Проверяем состояние ещё раз после await.
+                if (
+                    myGeneration !== playbackGeneration ||
+                    removedTrackIds.has(incomingTrackId)
+                ) {
+                    audioPlayer.pause();
+                    return;
+                }
+
             } catch {
-                document.getElementById("playbackStatus").textContent =
-                    "Нажми на страницу, чтобы разрешить воспроизведение";
+                if (myGeneration === playbackGeneration) {
+                    document.getElementById("playbackStatus").textContent =
+                        "Нажми на страницу, чтобы разрешить воспроизведение";
+                }
             }
         } else {
             audioPlayer.pause();
@@ -1191,19 +1432,23 @@ async function applyPlayback(data) {
 
     } catch (error) {
         console.error("Ошибка синхронизации:", error);
+
+    } finally {
+        // Устаревшая операция не должна менять состояние новой.
+        if (myGeneration === playbackGeneration) {
+            updateProgress();
+            updatePlayButton();
+
+            applyingRemoteTimer = setTimeout(() => {
+                if (myGeneration === playbackGeneration) {
+                    applyingRemoteState = false;
+                }
+            }, 500);
+        }
     }
-
-    updateProgress();
-    updatePlayButton();
-
-    applyingRemoteTimer = setTimeout(() => {
-        applyingRemoteState = false;
-    }, 500);
 }
 
 socket.on("playback_changed", data => {
-    // Обрабатываем событие и у создателя, и у участников.
-    // Это необходимо для переключения трека через очередь.
     applyPlayback(data);
 });
 
