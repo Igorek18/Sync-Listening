@@ -1,55 +1,53 @@
-
 import time
 
-from backend.socket_events import (
-    sio,
-    get_member,
-    check_room_owner,
-    send_system_message
-)
-
 from backend.redis_client import redis_client
-
+from backend.socket_events import sio, check_room_owner, get_member
 from backend.services.queue_service import (
     get_queue,
     add_to_queue,
     remove_from_queue,
     move_in_queue,
-    pop_next_from_queue
+    pop_next_from_queue,
 )
 
 
 async def send_queue_update(code: str):
-    await sio.emit(
-        "queue_update",
-        await get_queue(code),
-        room=code
-    )
+    queue = await get_queue(code)
+
+    # Оба события поддерживаются клиентом для совместимости.
+    await sio.emit("queue_update", queue, room=code)
+    await sio.emit("queue_updated", queue, room=code)
 
 
 @sio.event
 async def queue_get(sid, data=None):
-    code, username = await get_member(sid)
-
-    if not code:
-        return
-
-    await sio.emit(
-        "queue_update",
-        await get_queue(code),
-        to=sid
-    )
-
-
-@sio.event
-async def queue_add(sid, data):
-    code, username = await get_member(sid)
+    """Отправляет участнику актуальную очередь после входа в комнату."""
+    code, _ = await get_member(sid)
 
     if not code:
         await sio.emit(
             "queue_error",
             {"message": "Сначала войдите в комнату"},
-            to=sid
+            to=sid,
+        )
+        return
+
+    await sio.emit(
+        "queue_update",
+        await get_queue(code),
+        to=sid,
+    )
+
+
+@sio.event
+async def queue_add(sid, data):
+    code, _ = await get_member(sid)
+
+    if not code:
+        await sio.emit(
+            "queue_error",
+            {"message": "Сначала войдите в комнату"},
+            to=sid,
         )
         return
 
@@ -61,25 +59,22 @@ async def queue_add(sid, data):
     if not track_id:
         return
 
-    track = await add_to_queue(code, track_id)
+    success = await add_to_queue(code, track_id)
 
-    if not track:
+    if not success:
         await sio.emit(
             "queue_error",
             {
-                "message":
-                    "Композиция не найдена или уже находится в очереди"
+                "message": (
+                    "Композиция не найдена, уже добавлена "
+                    "или ещё не одобрена"
+                )
             },
-            to=sid
+            to=sid,
         )
         return
 
     await send_queue_update(code)
-
-    await send_system_message(
-        code,
-        f"{username} добавил в очередь: {track['title']}"
-    )
 
 
 @sio.event
@@ -89,11 +84,8 @@ async def queue_remove(sid, data):
     if not code:
         await sio.emit(
             "queue_error",
-            {
-                "message":
-                    "Только создатель может удалять треки из очереди"
-            },
-            to=sid
+            {"message": "Только создатель может изменять очередь"},
+            to=sid,
         )
         return
 
@@ -105,16 +97,7 @@ async def queue_remove(sid, data):
     if not track_id:
         return
 
-    success = await remove_from_queue(code, track_id)
-
-    if not success:
-        await sio.emit(
-            "queue_error",
-            {"message": "Композиция не найдена в очереди"},
-            to=sid
-        )
-        return
-
+    await remove_from_queue(code, track_id)
     await send_queue_update(code)
 
 
@@ -125,11 +108,8 @@ async def queue_move(sid, data):
     if not code:
         await sio.emit(
             "queue_error",
-            {
-                "message":
-                    "Только создатель может менять порядок очереди"
-            },
-            to=sid
+            {"message": "Только создатель может изменять очередь"},
+            to=sid,
         )
         return
 
@@ -139,21 +119,20 @@ async def queue_move(sid, data):
     track_id = str(data.get("track_id", "")).strip()
 
     try:
-        position = int(data.get("position"))
+        position = int(data.get("position", 0))
     except (ValueError, TypeError):
         return
 
-    success = await move_in_queue(
-        code,
-        track_id,
-        position
-    )
+    if not track_id:
+        return
+
+    success = await move_in_queue(code, track_id, position)
 
     if not success:
         await sio.emit(
             "queue_error",
             {"message": "Не удалось переместить композицию"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -167,11 +146,8 @@ async def queue_play_next(sid, data=None):
     if not code:
         await sio.emit(
             "queue_error",
-            {
-                "message":
-                    "Только создатель может включать следующий трек"
-            },
-            to=sid
+            {"message": "Только создатель может запускать очередь"},
+            to=sid,
         )
         return
 
@@ -181,43 +157,43 @@ async def queue_play_next(sid, data=None):
         await sio.emit(
             "queue_error",
             {"message": "Очередь пуста"},
-            to=sid
+            to=sid,
         )
+        await send_queue_update(code)
         return
 
-    room_key = f"room:{code}"
+    track_type = track.get("track_type", "mp3")
+    youtube_id = track.get("youtube_id", "")
     updated_at = time.time()
 
     await redis_client.hset(
-        room_key,
+        f"room:{code}",
         mapping={
             "track_id": track["id"],
-            "track_url": track["url"],
-            "track_title": track["title"],
+            "track_url": track.get("url", ""),
+            "track_title": track.get("title", "Без названия"),
+            "track_type": track_type,
+            "youtube_id": youtube_id,
             "playing": "true",
             "position": "0",
-            "updated_at": str(updated_at)
-        }
+            "updated_at": str(updated_at),
+        },
     )
 
     await sio.emit(
         "playback_changed",
         {
             "action": "play",
-            "source": "queue",
             "track_id": track["id"],
-            "track_url": track["url"],
-            "track_title": track["title"],
+            "track_url": track.get("url", ""),
+            "track_title": track.get("title", "Без названия"),
+            "track_type": track_type,
+            "youtube_id": youtube_id,
             "playing": True,
             "position": 0,
-            "updated_at": updated_at
+            "updated_at": updated_at,
         },
-        room=code
+        room=code,
     )
 
     await send_queue_update(code)
-
-    await send_system_message(
-        code,
-        f"Воспроизводится следующая композиция: {track['title']}"
-    )

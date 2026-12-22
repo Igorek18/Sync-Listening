@@ -11,6 +11,8 @@ let currentRoom = null;
 let currentUsername = null;
 let currentIsOwner = false;
 let currentTrackId = null;
+let currentTrackType = "mp3";
+let currentYoutubeId = null;
 
 let ownerToken = null;
 let ownerTokenRoom = null;
@@ -22,12 +24,18 @@ let playbackQueue = [];
 
 let applyingRemoteState = false;
 let applyingRemoteTimer = null;
-
-// Защита от устаревших асинхронных команд воспроизведения.
 let playbackGeneration = 0;
 
-// ID удалённых композиций, которые больше нельзя запускать.
 const removedTrackIds = new Set();
+
+// YouTube player state
+let youtubePlayer = null;
+let youtubeApiReady = false;
+let youtubePlayerReady = false;
+let youtubeReadyPromise = null;
+let youtubeReadyResolve = null;
+let youtubeProgressTimer = null;
+
 
 // ==========================================
 // УТИЛИТЫ
@@ -61,13 +69,469 @@ function updateConnection(connected) {
     if (dot) dot.classList.toggle("online", connected);
 }
 
+function getYoutubeId(track) {
+    if (!track) return null;
+
+    if (track.youtube_id) {
+        return String(track.youtube_id);
+    }
+
+    const url = String(track.url || "");
+
+    try {
+        const parsed = new URL(url);
+        const host = parsed.hostname.toLowerCase();
+
+        if (host === "youtu.be" || host === "www.youtu.be") {
+            return parsed.pathname.split("/").filter(Boolean)[0] || null;
+        }
+
+        if (
+            host === "youtube.com" ||
+            host === "www.youtube.com" ||
+            host === "m.youtube.com" ||
+            host === "music.youtube.com"
+        ) {
+            if (parsed.pathname === "/watch") {
+                return parsed.searchParams.get("v");
+            }
+
+            const parts = parsed.pathname.split("/").filter(Boolean);
+
+            if (
+                parts.length >= 2 &&
+                ["embed", "shorts", "live"].includes(parts[0])
+            ) {
+                return parts[1];
+            }
+        }
+    } catch {
+        return null;
+    }
+
+    return null;
+}
+
+function isYoutubeTrack(track) {
+    return track?.track_type === "youtube" ||
+        Boolean(track?.youtube_id);
+}
+
+
+// ==========================================
+// YOUTUBE PLAYER API
+// ==========================================
+
+function initializeYoutubeUI() {
+    // Создаём контейнер плеера, если его нет в HTML.
+    let container = document.getElementById("youtubePlayerContainer");
+
+    if (!container) {
+        container = document.createElement("div");
+        container.id = "youtubePlayerContainer";
+        container.className = "youtube-player-container hidden";
+
+        const playerBar = document.querySelector(".player-bar");
+
+        if (playerBar) {
+            playerBar.prepend(container);
+        } else {
+            document.body.appendChild(container);
+        }
+    }
+
+    let playerElement = document.getElementById("youtubePlayer");
+
+    if (!playerElement) {
+        playerElement = document.createElement("div");
+        playerElement.id = "youtubePlayer";
+        container.appendChild(playerElement);
+    }
+
+    // Добавляем необходимые стили, если они ещё не заданы в CSS.
+    if (!document.getElementById("youtubeDynamicStyles")) {
+        const style = document.createElement("style");
+        style.id = "youtubeDynamicStyles";
+
+        style.textContent = `
+            .youtube-player-container {
+                width: min(360px, 100%);
+                margin: 0 auto 10px;
+                overflow: hidden;
+                border-radius: 12px;
+                background: #000;
+                aspect-ratio: 16 / 9;
+            }
+
+            .youtube-player-container.hidden {
+                display: none !important;
+            }
+
+            .youtube-player-container iframe {
+                width: 100%;
+                height: 100%;
+                border: 0;
+            }
+
+            .youtube-proposal-form {
+                display: grid;
+                gap: 9px;
+                margin-top: 14px;
+                padding: 12px;
+                border: 1px solid var(--border, #223958);
+                border-radius: 12px;
+                background: var(--panel2, #14233c);
+            }
+
+            .youtube-proposal-form input {
+                width: 100%;
+                box-sizing: border-box;
+            }
+
+            .youtube-proposal-form button {
+                width: 100%;
+            }
+
+            .youtube-source-label {
+                display: inline-block;
+                margin-top: 5px;
+                color: var(--cyan, #45d5ff);
+                font-size: 11px;
+            }
+        `;
+
+        document.head.appendChild(style);
+    }
+
+    // Форма YouTube-предложения создаётся рядом с загрузкой MP3.
+    if (!document.getElementById("youtubeProposalForm")) {
+        const fileInput = document.getElementById("proposalFile");
+
+        const form = document.createElement("div");
+        form.id = "youtubeProposalForm";
+        form.className = "youtube-proposal-form";
+
+        const heading = document.createElement("strong");
+        heading.textContent = "Предложить видео с YouTube";
+
+        const titleInput = document.createElement("input");
+        titleInput.id = "youtubeProposalTitle";
+        titleInput.type = "text";
+        titleInput.maxLength = 150;
+        titleInput.placeholder = "Название композиции (необязательно)";
+
+        const urlInput = document.createElement("input");
+        urlInput.id = "youtubeProposalUrl";
+        urlInput.type = "url";
+        urlInput.placeholder = "https://www.youtube.com/watch?v=...";
+
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "secondary";
+        button.textContent = "Отправить YouTube-ссылку";
+        button.onclick = submitYoutubeProposal;
+
+        form.append(
+            heading,
+            titleInput,
+            urlInput,
+            button
+        );
+
+        if (fileInput?.parentElement) {
+            fileInput.parentElement.after(form);
+        } else {
+            document.getElementById("proposalList")?.before(form);
+        }
+    }
+
+    loadYoutubeApi();
+}
+
+function loadYoutubeApi() {
+    if (window.YT && window.YT.Player) {
+        youtubeApiReady = true;
+        createYoutubePlayer();
+        return;
+    }
+
+    if (document.getElementById("youtubeIframeApi")) {
+        return;
+    }
+
+    const script = document.createElement("script");
+    script.id = "youtubeIframeApi";
+    script.src = "https://www.youtube.com/iframe_api";
+    script.async = true;
+
+    document.head.appendChild(script);
+}
+
+window.onYouTubeIframeAPIReady = function () {
+    youtubeApiReady = true;
+    createYoutubePlayer();
+};
+
+function createYoutubePlayer() {
+    if (!youtubeApiReady || !window.YT?.Player) return;
+    if (youtubePlayer) return;
+
+    youtubePlayer = new YT.Player("youtubePlayer", {
+        width: "100%",
+        height: "100%",
+
+        playerVars: {
+            autoplay: 0,
+            controls: 1,
+            playsinline: 1,
+            rel: 0
+        },
+
+        events: {
+            onReady: () => {
+    youtubePlayerReady = true;
+
+    if (youtubeReadyResolve) {
+        youtubeReadyResolve();
+        youtubeReadyResolve = null;
+    }
+
+    updateYoutubePermissions();
+    updateYoutubeProgress();
+},
+
+            onStateChange: event => {
+    updateYoutubeProgress();
+
+    // Синхронизация управления через кнопки YouTube.
+    // Не отправляем обратно состояния, полученные от сервера.
+    if (
+        currentRoom &&
+        currentIsOwner &&
+        !applyingRemoteState &&
+        currentTrackType === "youtube" &&
+        currentTrackId &&
+        socket.connected
+    ) {
+        if (event.data === YT.PlayerState.PLAYING) {
+            sendPlayback("play", getCurrentPosition());
+        } else if (event.data === YT.PlayerState.PAUSED) {
+            sendPlayback("pause", getCurrentPosition());
+        }
+    }
+
+    if (event.data === YT.PlayerState.ENDED) {
+        if (
+            currentRoom &&
+            currentIsOwner &&
+            playbackQueue.length > 0
+        ) {
+            playNextFromQueue();
+        }
+    }
+
+    updatePlayButton();
+},
+
+            onError: event => {
+    console.error("Ошибка YouTube Player:", event.data);
+
+    const messages = {
+        2: "Некорректная ссылка или ID YouTube-видео",
+        5: "Видео не удалось воспроизвести в HTML5-плеере",
+        100: "Видео удалено, скрыто или недоступно",
+        101: "Автор видео запретил воспроизведение на сторонних сайтах",
+        150: "Автор видео запретил воспроизведение на сторонних сайтах",
+        153: "YouTube не получил данные для проверки источника"
+    };
+
+    const message = messages[event.data] ||
+        "YouTube не разрешает воспроизведение этого видео";
+
+    const status = document.getElementById("playbackStatus");
+
+    if (status) {
+        status.textContent = message;
+    }
+
+    setMessage("playerMessage", message, "error");
+
+    if (
+        currentRoom &&
+        currentIsOwner &&
+        currentTrackId &&
+        socket.connected &&
+        !applyingRemoteState
+    ) {
+        sendPlayback("pause", getCurrentPosition());
+    }
+}
+        }
+    });
+}
+function updateYoutubePermissions() {
+    const iframe = document.querySelector(
+        "#youtubePlayerContainer iframe"
+    );
+
+    if (!iframe) return;
+
+    // Участник видит плеер, но не может управлять им напрямую.
+    iframe.style.pointerEvents =
+        currentRoom && !currentIsOwner ? "none" : "auto";
+}
+function waitForYoutubePlayer() {
+    if (youtubePlayerReady && youtubePlayer) {
+        return Promise.resolve();
+    }
+
+    if (!youtubeReadyPromise) {
+        youtubeReadyPromise = new Promise(resolve => {
+            youtubeReadyResolve = resolve;
+        });
+    }
+
+    return youtubeReadyPromise;
+}
+
+async function playYoutubeVideo(
+    youtubeId,
+    position = 0,
+    playing = true,
+    forceLoad = false
+) {
+    if (!youtubeId) {
+        throw new Error("Не указан ID YouTube-видео");
+    }
+
+    if (!youtubeApiReady) {
+        loadYoutubeApi();
+    }
+
+    await waitForYoutubePlayer();
+
+    const container = document.getElementById("youtubePlayerContainer");
+    container?.classList.remove("hidden");
+
+    if (audioPlayer) {
+        audioPlayer.pause();
+        audioPlayer.removeAttribute("src");
+        audioPlayer.load();
+    }
+
+    const differentVideo = currentYoutubeId !== youtubeId;
+
+    if (forceLoad || differentVideo) {
+        currentYoutubeId = youtubeId;
+
+        if (playing) {
+            youtubePlayer.loadVideoById({
+                videoId: youtubeId,
+                startSeconds: position
+            });
+        } else {
+            youtubePlayer.cueVideoById({
+                videoId: youtubeId,
+                startSeconds: position
+            });
+        }
+    } else {
+        const currentTime = youtubePlayer.getCurrentTime() || 0;
+
+        if (Math.abs(currentTime - position) > 1.5) {
+            youtubePlayer.seekTo(position, true);
+        }
+
+        if (playing) {
+            youtubePlayer.playVideo();
+        } else {
+            youtubePlayer.pauseVideo();
+        }
+    }
+
+    if (playing) {
+        youtubePlayer.playVideo();
+    } else {
+        youtubePlayer.pauseVideo();
+    }
+
+    startYoutubeProgress();
+}
+
+function stopYoutubeVideo() {
+    if (youtubePlayer && youtubePlayerReady) {
+        youtubePlayer.stopVideo();
+    }
+
+    currentYoutubeId = null;
+
+    document.getElementById("youtubePlayerContainer")
+        ?.classList.add("hidden");
+
+    stopYoutubeProgress();
+}
+
+function startYoutubeProgress() {
+    stopYoutubeProgress();
+
+    youtubeProgressTimer = setInterval(() => {
+        if (
+            currentTrackType !== "youtube" ||
+            !youtubePlayer ||
+            !youtubePlayerReady
+        ) {
+            return;
+        }
+
+        updateYoutubeProgress();
+    }, 500);
+}
+
+function stopYoutubeProgress() {
+    if (youtubeProgressTimer) {
+        clearInterval(youtubeProgressTimer);
+        youtubeProgressTimer = null;
+    }
+}
+
+function updateYoutubeProgress() {
+    if (
+        currentTrackType !== "youtube" ||
+        !youtubePlayer ||
+        !youtubePlayerReady
+    ) {
+        return;
+    }
+
+    const current = youtubePlayer.getCurrentTime() || 0;
+    const duration = youtubePlayer.getDuration() || 0;
+
+    document.getElementById("currentTime").textContent =
+        formatTime(current);
+
+    document.getElementById("duration").textContent =
+        formatTime(duration);
+
+    progressBar.max = duration || 100;
+    progressBar.value = Math.min(current, duration || 100);
+
+    updatePlayButton();
+}
+
+
+// ==========================================
+// КОМНАТА
+// ==========================================
+
 function updateRoomInterface() {
     document.getElementById("roomSetup").classList.toggle(
-        "hidden", Boolean(currentRoom)
+        "hidden",
+        Boolean(currentRoom)
     );
 
     document.getElementById("roomConnected").classList.toggle(
-        "hidden", !currentRoom
+        "hidden",
+        !currentRoom
     );
 
     document.getElementById("headerRoomCode").textContent =
@@ -77,7 +541,8 @@ function updateRoomInterface() {
         currentRoom ? "В комнате" : "Не подключён";
 
     document.getElementById("roomStatus").classList.toggle(
-        "online", Boolean(currentRoom)
+        "online",
+        Boolean(currentRoom)
     );
 
     chatInput.disabled = !currentRoom;
@@ -91,19 +556,30 @@ function updateRoomInterface() {
                 : "Локальное воспроизведение";
 
     document.getElementById("playPauseButton").classList.toggle(
-        "hidden", !currentIsOwner || !currentRoom
+        "hidden",
+        !currentIsOwner || !currentRoom
     );
 
     progressBar.disabled = !(currentIsOwner && currentRoom);
 
     document.getElementById("votingOwnerControls").classList.toggle(
-        "hidden", !currentIsOwner
+        "hidden",
+        !currentIsOwner
     );
 
     renderUsers();
     renderVoting();
     renderQueue();
     loadTracks();
+    updateYoutubePermissions();
+}
+const stopButton = document.getElementById("stopButton");
+
+if (stopButton) {
+    stopButton.classList.toggle(
+        "hidden",
+        !currentIsOwner || !currentRoom || !currentTrackId
+    );
 }
 
 // ==========================================
@@ -124,11 +600,16 @@ async function createRoom() {
     }
 
     try {
-        const response = await fetch("/api/rooms", { method: "POST" });
+        const response = await fetch("/api/rooms", {
+            method: "POST"
+        });
+
         const result = await response.json();
 
         if (!response.ok) {
-            throw new Error(result.detail || "Не удалось создать комнату");
+            throw new Error(
+                result.detail || "Не удалось создать комнату"
+            );
         }
 
         ownerToken = result.owner_token;
@@ -179,9 +660,10 @@ socket.on("room_joined", data => {
 
     document.getElementById("roomTitle").textContent = data.code;
 
-    document.getElementById("roomRole").textContent = currentIsOwner
-        ? "Ты создатель комнаты. Можешь управлять плеером, голосованием и участниками."
-        : "Ты участник комнаты. Можешь общаться, предлагать музыку и голосовать.";
+    document.getElementById("roomRole").textContent =
+        currentIsOwner
+            ? "Ты создатель комнаты. Можешь управлять плеером, голосованием и участниками."
+            : "Ты участник комнаты. Можешь общаться, предлагать музыку и голосовать.";
 
     setMessage(
         "roomMessage",
@@ -218,6 +700,7 @@ function resetRoomState() {
     currentRoom = null;
     currentIsOwner = false;
     currentTrackId = null;
+    currentTrackType = "mp3";
 
     ownerToken = null;
     ownerTokenRoom = null;
@@ -245,11 +728,14 @@ function resetRoomState() {
     audioPlayer.removeAttribute("src");
     audioPlayer.load();
 
+    stopYoutubeVideo();
+
     document.getElementById("currentTrack").textContent =
         "Композиция не выбрана";
 
     document.getElementById("currentTime").textContent = "0:00";
     document.getElementById("duration").textContent = "0:00";
+
     progressBar.value = 0;
 
     document.getElementById("playbackStatus").textContent = "Ожидание";
@@ -281,6 +767,7 @@ socket.on("kicked", data => {
 
 socket.on("connect", () => updateConnection(true));
 socket.on("disconnect", () => updateConnection(false));
+
 
 // ==========================================
 // УЧАСТНИКИ
@@ -361,6 +848,7 @@ function kickMember(targetSid) {
     );
 }
 
+
 // ==========================================
 // ОКНО ПОДТВЕРЖДЕНИЯ
 // ==========================================
@@ -380,21 +868,23 @@ function showConfirmModal(
         <div class="confirm-overlay">
             <div class="confirm-window">
                 <div class="confirm-icon">!</div>
-                <h3>${title}</h3>
-                <p>${description}</p>
+                <h3></h3>
+                <p></p>
 
                 <div class="confirm-actions">
                     <button class="secondary" id="confirmCancel">
                         Отмена
                     </button>
 
-                    <button class="danger" id="confirmAccept">
-                        ${confirmText}
-                    </button>
+                    <button class="danger" id="confirmAccept"></button>
                 </div>
             </div>
         </div>
     `;
+
+    modal.querySelector("h3").textContent = title;
+    modal.querySelector("p").textContent = description;
+    modal.querySelector("#confirmAccept").textContent = confirmText;
 
     document.body.appendChild(modal);
 
@@ -423,6 +913,7 @@ function showConfirmModal(
 
     document.addEventListener("keydown", escapeHandler);
 }
+
 
 // ==========================================
 // КОД КОМНАТЫ
@@ -476,6 +967,7 @@ async function copyRoomCode() {
         );
     }
 }
+
 
 // ==========================================
 // ЧАТ
@@ -552,7 +1044,11 @@ socket.on("new_message", message => {
 });
 
 socket.on("chat_error", data => {
-    setMessage("chatMessageStatus", data?.message || "Ошибка отправки", "error");
+    setMessage(
+        "chatMessageStatus",
+        data?.message || "Ошибка отправки",
+        "error"
+    );
 });
 
 function sendChatMessage() {
@@ -563,7 +1059,11 @@ function sendChatMessage() {
     if (!text) return;
 
     if (text.length > 500) {
-        setMessage("chatMessageStatus", "Сообщение слишком длинное", "error");
+        setMessage(
+            "chatMessageStatus",
+            "Сообщение слишком длинное",
+            "error"
+        );
         return;
     }
 
@@ -576,6 +1076,7 @@ function sendChatMessage() {
 chatInput.addEventListener("keydown", event => {
     if (event.key === "Enter") sendChatMessage();
 });
+
 
 // ==========================================
 // МУЗЫКАЛЬНАЯ БИБЛИОТЕКА
@@ -621,6 +1122,12 @@ function renderTracks(tracks) {
         const title = document.createElement("div");
         title.className = "track-title";
         title.textContent = track.title || "Без названия";
+
+        const source = document.createElement("span");
+        source.className = "youtube-source-label";
+        source.textContent = isYoutubeTrack(track)
+            ? "YOUTUBE"
+            : "MP3";
 
         const actions = document.createElement("div");
         actions.className = "track-actions";
@@ -675,14 +1182,18 @@ function renderTracks(tracks) {
             actions.appendChild(remove);
         }
 
-        card.append(title, actions);
+        card.append(title, source, actions);
         container.appendChild(card);
     });
 }
 
 function proposeTrack(trackId) {
     if (!currentRoom) {
-        setMessage("libraryMessage", "Сначала войди в комнату", "error");
+        setMessage(
+            "libraryMessage",
+            "Сначала войди в комнату",
+            "error"
+        );
         return;
     }
 
@@ -706,20 +1217,17 @@ socket.on("tracks_updated", tracks => {
 });
 
 socket.on("track_delete_result", data => {
-    if (data?.success) {
-        setMessage(
-            "libraryMessage",
-            data.message || "Композиция удалена",
-            "success"
-        );
-    } else {
-        setMessage(
-            "libraryMessage",
-            data?.message || "Не удалось удалить композицию",
-            "error"
-        );
-    }
+    setMessage(
+        "libraryMessage",
+        data?.message || (
+            data?.success
+                ? "Композиция удалена"
+                : "Не удалось удалить композицию"
+        ),
+        data?.success ? "success" : "error"
+    );
 });
+
 
 // ==========================================
 // УДАЛЕНИЕ ТЕКУЩЕГО ТРЕКА
@@ -730,7 +1238,6 @@ function stopRemovedTrack(trackId) {
 
     const removedId = String(trackId);
 
-    // Останавливаем только ту композицию, которая была удалена.
     if (
         currentTrackId !== null &&
         String(currentTrackId) !== removedId
@@ -738,11 +1245,7 @@ function stopRemovedTrack(trackId) {
         return;
     }
 
-    // Запоминаем удалённый ID, чтобы старое событие
-    // playback_changed не смогло запустить его снова.
     removedTrackIds.add(removedId);
-
-    // Отменяем все ожидающие асинхронные операции play().
     playbackGeneration++;
 
     applyingRemoteState = true;
@@ -752,13 +1255,16 @@ function stopRemovedTrack(trackId) {
     audioPlayer.removeAttribute("src");
     audioPlayer.load();
 
+    stopYoutubeVideo();
+
     currentTrackId = null;
+    currentTrackType = "mp3";
 
     document.getElementById("currentTrack").textContent =
         "Композиция не выбрана";
 
-    const hint = document.getElementById("playerHint");
-    if (hint) hint.textContent = "Ожидание музыки";
+    document.getElementById("playerHint").textContent =
+        "Ожидание музыки";
 
     document.getElementById("currentTime").textContent = "0:00";
     document.getElementById("duration").textContent = "0:00";
@@ -781,26 +1287,80 @@ function stopRemovedTrack(trackId) {
 socket.on("track_removed", data => {
     if (!data || data.track_id === undefined) return;
 
-    console.log("[SOCKET] Получено событие track_removed:", data);
-
     stopRemovedTrack(data.track_id);
 });
 
+
 // ==========================================
-// ОШИБКИ И ЗАГРУЗКА ПРЕДЛОЖЕНИЙ
+// ЗАГРУЗКА MP3
 // ==========================================
 
-socket.on("proposal_error", data => {
-    setMessage(
-        "proposalMessage",
-        data?.message || "Ошибка предложения",
-        "error"
-    );
-});
+async function uploadProposal() {
+    if (!currentRoom) {
+        setMessage(
+            "proposalMessage",
+            "Сначала войди в комнату",
+            "error"
+        );
+        return;
+    }
+
+    const input = document.getElementById("proposalFile");
+    const file = input?.files?.[0];
+
+    if (!file) {
+        setMessage(
+            "proposalMessage",
+            "Выбери MP3-файл",
+            "error"
+        );
+        return;
+    }
+
+    if (!file.name.toLowerCase().endsWith(".mp3")) {
+        setMessage(
+            "proposalMessage",
+            "Можно загружать только MP3",
+            "error"
+        );
+        return;
+    }
+
+    if (file.size > 30 * 1024 * 1024) {
+        setMessage(
+            "proposalMessage",
+            "Максимальный размер — 30 МБ",
+            "error"
+        );
+        return;
+    }
+
+    try {
+        setMessage("proposalMessage", "Загружаем файл...");
+
+        const buffer = await file.arrayBuffer();
+
+        socket.emit("track_upload_proposal", {
+            filename: file.name,
+            content: new Uint8Array(buffer)
+        });
+
+    } catch {
+        setMessage(
+            "proposalMessage",
+            "Ошибка чтения файла",
+            "error"
+        );
+    }
+}
 
 socket.on("track_upload_result", data => {
     if (data?.success) {
-        setMessage("proposalMessage", data.message, "success");
+        setMessage(
+            "proposalMessage",
+            data.message,
+            "success"
+        );
 
         const fileInput = document.getElementById("proposalFile");
 
@@ -816,27 +1376,97 @@ socket.on("track_upload_result", data => {
     }
 });
 
+
 // ==========================================
-// ОЧЕРЕДЬ ВОСПРОИЗВЕДЕНИЯ
+// ПРЕДЛОЖЕНИЕ YOUTUBE
+// ==========================================
+
+function submitYoutubeProposal() {
+    if (!currentRoom) {
+        setMessage(
+            "proposalMessage",
+            "Сначала войди в комнату",
+            "error"
+        );
+        return;
+    }
+
+    const urlInput = document.getElementById("youtubeProposalUrl");
+    const titleInput = document.getElementById("youtubeProposalTitle");
+
+    const url = urlInput.value.trim();
+    const title = titleInput.value.trim();
+
+    if (!url) {
+        setMessage(
+            "proposalMessage",
+            "Вставь ссылку на YouTube",
+            "error"
+        );
+        return;
+    }
+
+    socket.emit("youtube_proposal_create", {
+        url,
+        title
+    });
+
+    setMessage(
+        "proposalMessage",
+        "Отправляем YouTube-ссылку на рассмотрение..."
+    );
+}
+
+socket.on("youtube_proposal_result", data => {
+    setMessage(
+        "proposalMessage",
+        data?.message || "YouTube-предложение отправлено",
+        data?.success ? "success" : "error"
+    );
+
+    if (data?.success) {
+        document.getElementById("youtubeProposalUrl").value = "";
+        document.getElementById("youtubeProposalTitle").value = "";
+    }
+});
+
+
+// ==========================================
+// ОЧЕРЕДЬ
 // ==========================================
 
 function addTrackToQueue(trackId) {
     if (!currentRoom) {
-        setMessage("libraryMessage", "Сначала войди в комнату", "error");
+        setMessage(
+            "libraryMessage",
+            "Сначала войди в комнату",
+            "error"
+        );
         return;
     }
 
     socket.emit("queue_add", { track_id: trackId });
-    setMessage("libraryMessage", "Добавляем композицию в очередь...");
+
+    setMessage(
+        "libraryMessage",
+        "Добавляем композицию в очередь..."
+    );
 }
 
-socket.on("queue_update", data => {
+function handleQueueUpdate(data) {
     playbackQueue = Array.isArray(data) ? data : [];
     renderQueue();
-});
+}
+
+socket.on("queue_update", handleQueueUpdate);
+socket.on("queue_updated", handleQueueUpdate);
 
 socket.on("queue_error", data => {
-    setMessage("queueMessage", data?.message || "Ошибка очереди", "error");
+    setMessage(
+        "queueMessage",
+        data?.message || "Ошибка очереди",
+        "error"
+    );
 });
 
 function renderQueue() {
@@ -847,7 +1477,10 @@ function renderQueue() {
     container.replaceChildren();
 
     const count = document.getElementById("queueCount");
-    if (count) count.textContent = playbackQueue.length;
+
+    if (count) {
+        count.textContent = playbackQueue.length;
+    }
 
     if (!currentRoom || playbackQueue.length === 0) {
         container.innerHTML =
@@ -872,9 +1505,11 @@ function renderQueue() {
 
         const meta = document.createElement("div");
         meta.className = "queue-meta";
-        meta.textContent = index === 0
-            ? "Следующая композиция"
-            : "В очереди";
+        meta.textContent = isYoutubeTrack(track)
+            ? "YouTube · " + (index === 0 ? "Следующая композиция" : "В очереди")
+            : index === 0
+                ? "Следующая композиция"
+                : "В очереди";
 
         info.append(title, meta);
         item.append(position, info);
@@ -914,13 +1549,18 @@ function renderQueue() {
 function moveQueueTrack(trackId, position) {
     if (!currentIsOwner || !currentRoom) return;
 
-    socket.emit("queue_move", { track_id: trackId, position });
+    socket.emit("queue_move", {
+        track_id: trackId,
+        position
+    });
 }
 
 function removeQueueTrack(trackId) {
     if (!currentIsOwner || !currentRoom) return;
 
-    socket.emit("queue_remove", { track_id: trackId });
+    socket.emit("queue_remove", {
+        track_id: trackId
+    });
 }
 
 function playNextFromQueue() {
@@ -929,52 +1569,18 @@ function playNextFromQueue() {
     socket.emit("queue_play_next");
 }
 
-// ==========================================
-// ЗАГРУЗКА MP3 В КОМНАТУ
-// ==========================================
-
-async function uploadProposal() {
-    if (!currentRoom) {
-        setMessage("proposalMessage", "Сначала войди в комнату", "error");
-        return;
-    }
-
-    const input = document.getElementById("proposalFile");
-    const file = input.files[0];
-
-    if (!file) {
-        setMessage("proposalMessage", "Выбери MP3-файл", "error");
-        return;
-    }
-
-    if (!file.name.toLowerCase().endsWith(".mp3")) {
-        setMessage("proposalMessage", "Можно загружать только MP3", "error");
-        return;
-    }
-
-    if (file.size > 30 * 1024 * 1024) {
-        setMessage("proposalMessage", "Максимальный размер — 30 МБ", "error");
-        return;
-    }
-
-    try {
-        setMessage("proposalMessage", "Загружаем файл...");
-
-        const buffer = await file.arrayBuffer();
-
-        socket.emit("track_upload_proposal", {
-            filename: file.name,
-            content: new Uint8Array(buffer)
-        });
-
-    } catch {
-        setMessage("proposalMessage", "Ошибка чтения файла", "error");
-    }
-}
 
 // ==========================================
 // ПРЕДЛОЖЕНИЯ
 // ==========================================
+
+socket.on("proposal_error", data => {
+    setMessage(
+        "proposalMessage",
+        data?.message || "Ошибка предложения",
+        "error"
+    );
+});
 
 socket.on("proposals_update", data => {
     proposals = Array.isArray(data) ? data : [];
@@ -1004,7 +1610,7 @@ function renderProposals() {
 
         const title = document.createElement("div");
         title.className = "track-title";
-        title.textContent = proposal.title;
+        title.textContent = proposal.title || "Без названия";
 
         const status = document.createElement("span");
         status.className = "status " + proposal.status;
@@ -1018,8 +1624,14 @@ function renderProposals() {
 
         const meta = document.createElement("div");
         meta.className = "proposal-meta";
+
         meta.textContent =
-            "Предложил: " + (proposal.username || "Участник");
+            "Предложил: " + (proposal.username || "Участник") +
+            (
+                proposal.track_type === "youtube"
+                    ? " · YouTube"
+                    : " · MP3"
+            );
 
         card.append(top, meta);
 
@@ -1030,6 +1642,7 @@ function renderProposals() {
             const approve = document.createElement("button");
             approve.className = "success small";
             approve.textContent = "Одобрить";
+
             approve.onclick = () => {
                 socket.emit("proposal_approve", {
                     proposal_id: proposal.id
@@ -1039,6 +1652,7 @@ function renderProposals() {
             const reject = document.createElement("button");
             reject.className = "danger small";
             reject.textContent = "Отклонить";
+
             reject.onclick = () => {
                 socket.emit("proposal_reject", {
                     proposal_id: proposal.id
@@ -1052,6 +1666,7 @@ function renderProposals() {
         container.appendChild(card);
     });
 }
+
 
 // ==========================================
 // ГОЛОСОВАНИЕ
@@ -1068,7 +1683,11 @@ socket.on("voting_update", data => {
 });
 
 socket.on("voting_error", data => {
-    setMessage("votingMessage", data?.message || "Ошибка голосования", "error");
+    setMessage(
+        "votingMessage",
+        data?.message || "Ошибка голосования",
+        "error"
+    );
 });
 
 function renderVoting() {
@@ -1084,7 +1703,10 @@ function renderVoting() {
 
     const status = document.getElementById("votingStatus");
 
-    status.textContent = active ? "Идёт голосование" : "Завершено";
+    status.textContent = active
+        ? "Идёт голосование"
+        : "Завершено";
+
     status.classList.toggle("online", active);
 
     document.getElementById("votingInfo").textContent =
@@ -1120,7 +1742,7 @@ function renderVoting() {
 
         const title = document.createElement("div");
         title.className = "track-title";
-        title.textContent = candidate.title;
+        title.textContent = candidate.title || "Без названия";
 
         const votes = document.createElement("span");
         votes.className = "vote-count";
@@ -1146,6 +1768,7 @@ function renderVoting() {
             const vote = document.createElement("button");
             vote.className = "small";
             vote.textContent = "Голосовать";
+
             vote.onclick = () => {
                 socket.emit("voting_vote", {
                     track_id: candidate.track_id
@@ -1163,7 +1786,9 @@ function renderVoting() {
             play.onclick = () => playTrack({
                 id: candidate.track_id,
                 title: candidate.title,
-                url: candidate.url
+                url: candidate.url,
+                track_type: candidate.track_type,
+                youtube_id: candidate.youtube_id
             });
 
             actions.appendChild(play);
@@ -1192,18 +1817,28 @@ function renderVoting() {
 }
 
 function startVoting() {
-    if (currentIsOwner) socket.emit("voting_start");
+    if (currentIsOwner) {
+        socket.emit("voting_start");
+    }
 }
 
 function closeVoting() {
-    if (currentIsOwner) socket.emit("voting_close");
+    if (currentIsOwner) {
+        socket.emit("voting_close");
+    }
 }
 
+
 // ==========================================
-// ПЛЕЕР
+// ПЛЕЕР: ОБЩИЕ ФУНКЦИИ
 // ==========================================
 
 function updateProgress() {
+    if (currentTrackType === "youtube") {
+        updateYoutubeProgress();
+        return;
+    }
+
     const duration = audioPlayer.duration || 0;
     const current = audioPlayer.currentTime || 0;
 
@@ -1222,14 +1857,37 @@ audioPlayer.addEventListener("loadedmetadata", updateProgress);
 audioPlayer.addEventListener("durationchange", updateProgress);
 
 function updatePlayButton() {
+    let playing = false;
+
+    if (currentTrackType === "youtube") {
+        if (youtubePlayer && youtubePlayerReady && window.YT) {
+            playing =
+                youtubePlayer.getPlayerState() === YT.PlayerState.PLAYING;
+        }
+    } else {
+        playing = !audioPlayer.paused;
+    }
+
     document.getElementById("playPauseButton").textContent =
-        audioPlayer.paused ? "▶" : "Ⅱ";
+        playing ? "Ⅱ" : "▶";
 
     document.getElementById("playbackStatus").textContent =
-        audioPlayer.paused ? "На паузе" : "Воспроизводится";
+        playing ? "Воспроизводится" : "На паузе";
 }
 
-function sendPlayback(action) {
+function getCurrentPosition() {
+    if (
+        currentTrackType === "youtube" &&
+        youtubePlayer &&
+        youtubePlayerReady
+    ) {
+        return youtubePlayer.getCurrentTime() || 0;
+    }
+
+    return audioPlayer.currentTime || 0;
+}
+
+function sendPlayback(action, position = null) {
     if (!currentRoom || !currentIsOwner) return;
     if (!currentTrackId || !socket.connected) return;
     if (applyingRemoteState) return;
@@ -1237,12 +1895,14 @@ function sendPlayback(action) {
     socket.emit("playback_action", {
         action,
         track_id: currentTrackId,
-        position: audioPlayer.currentTime
+        position: position === null
+            ? getCurrentPosition()
+            : position
     });
 }
 
-function playTrack(track) {
-    if (!track || !track.id || !track.url) return;
+async function playTrack(track) {
+    if (!track || !track.id) return;
 
     if (currentRoom && !currentIsOwner) {
         setMessage(
@@ -1255,7 +1915,6 @@ function playTrack(track) {
 
     const trackId = String(track.id);
 
-    // Не разрешаем запускать композицию, удалённую ранее.
     if (removedTrackIds.has(trackId)) {
         setMessage(
             "playerMessage",
@@ -1268,15 +1927,60 @@ function playTrack(track) {
     playbackGeneration++;
 
     currentTrackId = track.id;
-
-    audioPlayer.src = track.url;
-    audioPlayer.load();
+    currentTrackType = isYoutubeTrack(track) ? "youtube" : "mp3";
 
     document.getElementById("currentTrack").textContent =
         track.title || "Без названия";
 
     document.getElementById("playerHint").textContent =
         "Сейчас играет";
+
+    if (currentTrackType === "youtube") {
+        const youtubeId = getYoutubeId(track);
+
+        if (!youtubeId) {
+            setMessage(
+                "playerMessage",
+                "Не удалось определить YouTube-видео",
+                "error"
+            );
+            return;
+        }
+
+        if (currentRoom) {
+            sendPlayback("play", 0);
+            return;
+        }
+
+        try {
+            await playYoutubeVideo(
+                youtubeId,
+                0,
+                true,
+                true
+            );
+        } catch (error) {
+            console.error(error);
+
+            setMessage(
+                "playerMessage",
+                "Не удалось запустить YouTube-видео",
+                "error"
+            );
+        }
+
+        return;
+    }
+
+    stopYoutubeVideo();
+
+    if (currentRoom) {
+        sendPlayback("play", 0);
+        return;
+    }
+
+    audioPlayer.src = track.url;
+    audioPlayer.load();
 
     audioPlayer.play().catch(() => {
         setMessage(
@@ -1287,8 +1991,22 @@ function playTrack(track) {
     });
 }
 
-function togglePlayback() {
+async function togglePlayback() {
     if (!currentIsOwner || !currentRoom) return;
+
+    if (currentTrackType === "youtube") {
+        if (!youtubePlayer || !youtubePlayerReady) return;
+
+        const state = youtubePlayer.getPlayerState();
+        const isPlaying = state === YT.PlayerState.PLAYING;
+
+        sendPlayback(
+            isPlaying ? "pause" : "play",
+            getCurrentPosition()
+        );
+
+        return;
+    }
 
     if (audioPlayer.paused) {
         audioPlayer.play().catch(() => {
@@ -1320,31 +2038,81 @@ progressBar.addEventListener("input", () => {
 progressBar.addEventListener("change", () => {
     if (!currentIsOwner || !currentRoom) return;
 
-    audioPlayer.currentTime = Number(progressBar.value);
-    sendPlayback("seek");
+    const position = Number(progressBar.value);
+
+    if (currentTrackType === "youtube") {
+        if (youtubePlayer && youtubePlayerReady) {
+            youtubePlayer.seekTo(position, true);
+            sendPlayback("seek", position);
+        }
+    } else {
+        audioPlayer.currentTime = position;
+        sendPlayback("seek", position);
+    }
 });
+
 
 // ==========================================
 // СИНХРОНИЗАЦИЯ ВОСПРОИЗВЕДЕНИЯ
 // ==========================================
 
 async function applyPlayback(data) {
-    if (!data || !data.track_url) return;
+    if (!data) return;
 
     const incomingTrackId = String(data.track_id ?? "");
 
+    // Сервер может отправить stop с пустой ссылкой.
+    if (
+        data.action === "stop" ||
+        !data.track_url
+    ) {
+        playbackGeneration++;
+
+        applyingRemoteState = true;
+        clearTimeout(applyingRemoteTimer);
+
+        audioPlayer.pause();
+        audioPlayer.removeAttribute("src");
+        audioPlayer.load();
+
+        stopYoutubeVideo();
+
+        currentTrackId = null;
+        currentTrackType = "mp3";
+
+        document.getElementById("currentTrack").textContent =
+            "Композиция не выбрана";
+
+        document.getElementById("playerHint").textContent =
+            "Ожидание музыки";
+
+        document.getElementById("currentTime").textContent = "0:00";
+        document.getElementById("duration").textContent = "0:00";
+
+        progressBar.value = 0;
+
+        document.getElementById("playbackStatus").textContent =
+            "Остановлено";
+
+        updatePlayButton();
+
+        applyingRemoteTimer = setTimeout(() => {
+            applyingRemoteState = false;
+        }, 500);
+
+        return;
+    }
+
     if (!incomingTrackId) return;
 
-    // Не принимаем запоздавшее событие для удалённого трека.
     if (removedTrackIds.has(incomingTrackId)) {
         console.warn(
-            "[PLAYER] Игнорируем синхронизацию удалённого трека:",
+            "[PLAYER] Игнорируем удалённый трек:",
             incomingTrackId
         );
         return;
     }
 
-    // Каждая новая команда синхронизации отменяет предыдущую.
     playbackGeneration++;
     const myGeneration = playbackGeneration;
 
@@ -1354,87 +2122,112 @@ async function applyPlayback(data) {
     const position = Math.max(0, Number(data.position) || 0);
 
     const isPlaying =
-        data.playing === true || data.playing === "true";
+        data.playing === true ||
+        data.playing === "true";
 
-    const trackUrl = new URL(
-        data.track_url,
-        window.location.href
-    ).href;
+    const trackType = data.track_type === "youtube"
+        ? "youtube"
+        : "mp3";
 
     currentTrackId = data.track_id;
+    currentTrackType = trackType;
 
     document.getElementById("currentTrack").textContent =
         data.track_title || "Без названия";
 
     document.getElementById("playerHint").textContent =
-        "Сейчас играет";
+        trackType === "youtube"
+            ? "YouTube"
+            : "Сейчас играет";
 
     try {
-        if (audioPlayer.src !== trackUrl) {
-            audioPlayer.src = trackUrl;
-            audioPlayer.load();
-
-            await new Promise(resolve => {
-                if (audioPlayer.readyState >= 1) {
-                    resolve();
-                    return;
-                }
-
-                audioPlayer.addEventListener(
-                    "loadedmetadata",
-                    resolve,
-                    { once: true }
-                );
-
-                audioPlayer.addEventListener(
-                    "error",
-                    resolve,
-                    { once: true }
-                );
+        if (trackType === "youtube") {
+            const youtubeId = data.youtube_id || getYoutubeId({
+                url: data.track_url
             });
-        }
 
-        // Пока загружалась музыка, могла прийти команда удаления
-        // или более новая команда воспроизведения.
-        if (myGeneration !== playbackGeneration) return;
-
-        if (removedTrackIds.has(incomingTrackId)) return;
-
-        if (
-            audioPlayer.readyState >= 1 &&
-            Math.abs(audioPlayer.currentTime - position) > 1
-        ) {
-            audioPlayer.currentTime = position;
-        }
-
-        if (isPlaying) {
-            try {
-                await audioPlayer.play();
-
-                // Проверяем состояние ещё раз после await.
-                if (
-                    myGeneration !== playbackGeneration ||
-                    removedTrackIds.has(incomingTrackId)
-                ) {
-                    audioPlayer.pause();
-                    return;
-                }
-
-            } catch {
-                if (myGeneration === playbackGeneration) {
-                    document.getElementById("playbackStatus").textContent =
-                        "Нажми на страницу, чтобы разрешить воспроизведение";
-                }
+            if (!youtubeId) {
+                throw new Error("Некорректный YouTube ID");
             }
-        } else {
+
             audioPlayer.pause();
+
+            await playYoutubeVideo(
+                youtubeId,
+                position,
+                isPlaying,
+                currentYoutubeId !== youtubeId
+            );
+
+        } else {
+            stopYoutubeVideo();
+
+            const trackUrl = new URL(
+                data.track_url,
+                window.location.href
+            ).href;
+
+            if (audioPlayer.src !== trackUrl) {
+                audioPlayer.src = trackUrl;
+                audioPlayer.load();
+
+                await new Promise(resolve => {
+                    if (audioPlayer.readyState >= 1) {
+                        resolve();
+                        return;
+                    }
+
+                    audioPlayer.addEventListener(
+                        "loadedmetadata",
+                        resolve,
+                        { once: true }
+                    );
+
+                    audioPlayer.addEventListener(
+                        "error",
+                        resolve,
+                        { once: true }
+                    );
+                });
+            }
+
+            if (myGeneration !== playbackGeneration) return;
+            if (removedTrackIds.has(incomingTrackId)) return;
+
+            if (
+                audioPlayer.readyState >= 1 &&
+                Math.abs(audioPlayer.currentTime - position) > 1
+            ) {
+                audioPlayer.currentTime = position;
+            }
+
+            if (isPlaying) {
+                try {
+                    await audioPlayer.play();
+
+                    if (
+                        myGeneration !== playbackGeneration ||
+                        removedTrackIds.has(incomingTrackId)
+                    ) {
+                        audioPlayer.pause();
+                        return;
+                    }
+
+                } catch {
+                    if (myGeneration === playbackGeneration) {
+                        document.getElementById("playbackStatus").textContent =
+                            "Нажми на страницу, чтобы разрешить воспроизведение";
+                    }
+                }
+            } else {
+                audioPlayer.pause();
+            }
         }
 
     } catch (error) {
         console.error("Ошибка синхронизации:", error);
 
     } finally {
-        // Устаревшая операция не должна менять состояние новой.
         if (myGeneration === playbackGeneration) {
             updateProgress();
             updatePlayButton();
@@ -1452,19 +2245,27 @@ socket.on("playback_changed", data => {
     applyPlayback(data);
 });
 
+
 // ==========================================
-// ЗАВЕРШЕНИЕ ТРЕКА
+// ЗАВЕРШЕНИЕ MP3
 // ==========================================
 
 audioPlayer.addEventListener("ended", () => {
-    if (currentRoom && currentIsOwner && playbackQueue.length > 0) {
+    if (
+        currentRoom &&
+        currentIsOwner &&
+        playbackQueue.length > 0
+    ) {
         playNextFromQueue();
     }
 });
 
+
 // ==========================================
 // ЗАПУСК
 // ==========================================
+
+initializeYoutubeUI();
 
 updateConnection(socket.connected);
 updateRoomInterface();

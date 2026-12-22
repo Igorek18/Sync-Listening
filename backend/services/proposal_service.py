@@ -1,36 +1,32 @@
-
 import json
 import uuid
-from datetime import datetime, timezone
 
 from backend.redis_client import redis_client
 from backend.services.track_service import (
     get_track,
     publish_pending_track,
-    delete_pending_track
+    publish_pending_youtube_track,
+    delete_pending_track,
 )
 
 
-def get_proposals_key(code: str):
-    return f"room:{code.upper()}:proposals"
+def proposals_key(code: str):
+    return f"room:{code}:proposals"
 
 
 async def create_proposal(
     code: str,
     track_id: str,
-    user_id: str,
+    sid: str,
     username: str,
-    is_uploaded: bool = False
+    is_uploaded: bool = False,
 ):
-    """Создаёт предложение существующего или временно загруженного трека."""
-    room_key = f"room:{code.upper()}"
-
-    if not await redis_client.exists(room_key):
-        return None
-
     track = await get_track(track_id)
 
     if not track:
+        return None
+
+    if not is_uploaded and track.get("pending") == "true":
         return None
 
     proposal_id = str(uuid.uuid4())
@@ -38,19 +34,20 @@ async def create_proposal(
     proposal = {
         "id": proposal_id,
         "track_id": track_id,
-        "title": track.get("title", "Неизвестный трек"),
+        "title": track.get("title", "Без названия"),
         "url": track.get("url", ""),
-        "user_id": user_id,
+        "track_type": track.get("track_type", "mp3"),
+        "youtube_id": track.get("youtube_id", ""),
         "username": username,
+        "user_sid": sid,
         "status": "pending",
         "is_uploaded": bool(is_uploaded),
-        "created_at": datetime.now(timezone.utc).isoformat()
     }
 
     await redis_client.hset(
-        get_proposals_key(code),
+        proposals_key(code),
         proposal_id,
-        json.dumps(proposal, ensure_ascii=False)
+        json.dumps(proposal, ensure_ascii=False),
     )
 
     return proposal
@@ -58,45 +55,56 @@ async def create_proposal(
 
 async def get_proposals(code: str):
     raw_proposals = await redis_client.hgetall(
-        get_proposals_key(code)
+        proposals_key(code)
     )
 
     proposals = []
 
     for raw in raw_proposals.values():
         try:
-            proposals.append(json.loads(raw))
+            proposal = json.loads(raw)
+            proposals.append(proposal)
         except (json.JSONDecodeError, TypeError):
             continue
 
     proposals.sort(
-        key=lambda item: item.get("created_at", "")
+        key=lambda item: (
+            item.get("status") != "pending",
+            item.get("id", ""),
+        )
     )
 
     return proposals
 
 
-async def approve_proposal(code: str, proposal_id: str):
-    """Одобряет предложение и публикует временно загруженный трек."""
-    key = get_proposals_key(code)
-
-    raw = await redis_client.hget(key, proposal_id)
+async def get_proposal(code: str, proposal_id: str):
+    raw = await redis_client.hget(
+        proposals_key(code),
+        proposal_id,
+    )
 
     if not raw:
         return None
 
-    proposal = json.loads(raw)
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
 
-    if proposal.get("status") != "pending":
+
+async def approve_proposal(code: str, proposal_id: str):
+    proposal = await get_proposal(code, proposal_id)
+
+    if not proposal or proposal.get("status") != "pending":
         return None
 
     track_id = proposal.get("track_id")
 
-    if not track_id:
-        return None
-
     if proposal.get("is_uploaded"):
-        track = await publish_pending_track(track_id)
+        if proposal.get("track_type") == "youtube":
+            track = await publish_pending_youtube_track(track_id)
+        else:
+            track = await publish_pending_track(track_id)
     else:
         track = await get_track(track_id)
 
@@ -104,40 +112,37 @@ async def approve_proposal(code: str, proposal_id: str):
         return None
 
     proposal["status"] = "approved"
-    proposal["url"] = track.get("url", proposal.get("url", ""))
+    proposal["title"] = track.get("title", proposal["title"])
+    proposal["url"] = track.get("url", "")
+    proposal["track_type"] = track.get("track_type", "mp3")
+    proposal["youtube_id"] = track.get("youtube_id", "")
 
     await redis_client.hset(
-        key,
+        proposals_key(code),
         proposal_id,
-        json.dumps(proposal, ensure_ascii=False)
+        json.dumps(proposal, ensure_ascii=False),
     )
 
     return proposal
 
 
 async def reject_proposal(code: str, proposal_id: str):
-    """Отклоняет предложение и удаляет его временный файл, если он был загружен."""
-    key = get_proposals_key(code)
+    proposal = await get_proposal(code, proposal_id)
 
-    raw = await redis_client.hget(key, proposal_id)
-
-    if not raw:
-        return None
-
-    proposal = json.loads(raw)
-
-    if proposal.get("status") != "pending":
+    if not proposal or proposal.get("status") != "pending":
         return None
 
     if proposal.get("is_uploaded"):
-        await delete_pending_track(proposal["track_id"])
+        await delete_pending_track(
+            proposal.get("track_id")
+        )
 
     proposal["status"] = "rejected"
 
     await redis_client.hset(
-        key,
+        proposals_key(code),
         proposal_id,
-        json.dumps(proposal, ensure_ascii=False)
+        json.dumps(proposal, ensure_ascii=False),
     )
 
     return proposal

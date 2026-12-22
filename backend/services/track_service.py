@@ -1,175 +1,232 @@
 
+import re
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse, parse_qs
 
 from backend.config import MUSIC_DIR, TRACKS_KEY
 from backend.redis_client import redis_client
 
 
-def get_track_path(filename: str):
-    """Возвращает безопасный путь к MP3-файлу."""
-    music_dir = Path(MUSIC_DIR).resolve()
-    file_path = (music_dir / filename).resolve()
-
-    if file_path.parent != music_dir:
-        return None
-
-    return file_path
+YOUTUBE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
-async def remove_track_record(track_id: str, filename=None):
-    """Удаляет файл и запись композиции из Memurai."""
-    if filename:
-        file_path = get_track_path(filename)
+def extract_youtube_id(url: str) -> str:
+    """Извлекает ID видео из поддерживаемых ссылок YouTube."""
 
-        if file_path and file_path.is_file():
-            file_path.unlink()
+    raw_url = str(url or "").strip()
 
-    await redis_client.lrem(TRACKS_KEY, 0, track_id)
-    await redis_client.delete(f"track:{track_id}")
+    if not raw_url:
+        raise ValueError("Укажи ссылку на YouTube.")
+
+    if "://" not in raw_url:
+        raw_url = "https://" + raw_url
+
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    parts = [part for part in parsed.path.split("/") if part]
+
+    youtube_id = None
+
+    if host in {"youtu.be", "www.youtu.be"}:
+        if parts:
+            youtube_id = parts[0]
+
+    elif host in {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+    }:
+        if parsed.path == "/watch":
+            youtube_id = parse_qs(parsed.query).get("v", [None])[0]
+
+        elif len(parts) >= 2 and parts[0] in {
+            "shorts",
+            "embed",
+            "live",
+        }:
+            youtube_id = parts[1]
+
+    if not youtube_id or not YOUTUBE_ID_PATTERN.fullmatch(youtube_id):
+        raise ValueError("Некорректная ссылка YouTube.")
+
+    return youtube_id
 
 
-async def save_track(original_filename: str, content: bytes):
-    """Сохраняет MP3 сразу в общую библиотеку."""
-    track_id = str(uuid.uuid4())
-    filename = f"{track_id}.mp3"
-    file_path = get_track_path(filename)
+async def save_track(filename: str, content: bytes, username: str):
+    """Сохраняет обычную MP3-композицию в библиотеку."""
 
-    if file_path is None:
-        raise ValueError("Некорректный путь к музыкальному файлу")
+    if not content:
+        raise ValueError("Файл пустой.")
 
-    title = Path(original_filename).stem
-    url = f"/music/{filename}"
+    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
+    track_id = uuid.uuid4().hex
+    safe_filename = Path(filename).name
+    extension = Path(safe_filename).suffix.lower()
+
+    if extension != ".mp3":
+        raise ValueError("Поддерживаются только MP3-файлы.")
+
+    stored_filename = f"{track_id}.mp3"
+    file_path = MUSIC_DIR / stored_filename
     file_path.write_bytes(content)
+
+    track = {
+        "id": track_id,
+        "title": Path(safe_filename).stem,
+        "filename": stored_filename,
+        "url": f"/music/{stored_filename}",
+        "track_type": "mp3",
+        "youtube_id": "",
+        "username": username,
+        "pending": "false",
+    }
 
     try:
         await redis_client.hset(
             f"track:{track_id}",
-            mapping={
-                "id": track_id,
-                "title": title,
-                "filename": filename,
-                "url": url,
-                "pending": "false"
-            }
+            mapping=track,
         )
-
         await redis_client.rpush(TRACKS_KEY, track_id)
-
     except Exception:
         file_path.unlink(missing_ok=True)
-        await redis_client.delete(f"track:{track_id}")
-        await redis_client.lrem(TRACKS_KEY, 0, track_id)
         raise
 
-    return {
-        "id": track_id,
-        "title": title,
-        "filename": filename,
-        "url": url
-    }
+    return track
 
 
-async def save_pending_track(original_filename: str, content: bytes):
-    """Сохраняет MP3 как временное предложение, не добавляя его в библиотеку."""
-    track_id = str(uuid.uuid4())
-    filename = f"pending_{track_id}.mp3"
-    file_path = get_track_path(filename)
+async def save_pending_track(
+    filename: str,
+    content: bytes,
+    username: str,
+):
+    """Сохраняет MP3 как ожидающее одобрения предложение."""
 
-    if file_path is None:
-        raise ValueError("Некорректный путь к музыкальному файлу")
+    if not content:
+        raise ValueError("Файл пустой.")
 
-    title = Path(original_filename).stem
-    url = f"/music/{filename}"
+    MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
+    track_id = uuid.uuid4().hex
+    safe_filename = Path(filename).name
+
+    if Path(safe_filename).suffix.lower() != ".mp3":
+        raise ValueError("Поддерживаются только MP3-файлы.")
+
+    stored_filename = f"{track_id}.mp3"
+    file_path = MUSIC_DIR / stored_filename
     file_path.write_bytes(content)
+
+    track = {
+        "id": track_id,
+        "title": Path(safe_filename).stem,
+        "filename": stored_filename,
+        "url": f"/music/{stored_filename}",
+        "track_type": "mp3",
+        "youtube_id": "",
+        "username": username,
+        "pending": "true",
+    }
 
     try:
         await redis_client.hset(
             f"track:{track_id}",
-            mapping={
-                "id": track_id,
-                "title": title,
-                "filename": filename,
-                "url": url,
-                "pending": "true"
-            }
+            mapping=track,
         )
-
     except Exception:
         file_path.unlink(missing_ok=True)
-        await redis_client.delete(f"track:{track_id}")
         raise
 
-    return {
+    return track
+
+
+async def save_youtube_track(
+    url: str,
+    title: str,
+    username: str,
+):
+    """Создаёт ожидающее одобрения YouTube-предложение."""
+
+    youtube_id = extract_youtube_id(url)
+
+    title = str(title or "").strip()
+
+    if not title:
+        title = f"YouTube — {youtube_id}"
+
+    if len(title) > 150:
+        raise ValueError("Название композиции слишком длинное.")
+
+    track_id = uuid.uuid4().hex
+
+    track = {
         "id": track_id,
         "title": title,
-        "filename": filename,
-        "url": url,
-        "pending": True
+        "filename": "",
+        "url": f"https://www.youtube.com/watch?v={youtube_id}",
+        "track_type": "youtube",
+        "youtube_id": youtube_id,
+        "username": username,
+        "pending": "true",
     }
+
+    await redis_client.hset(
+        f"track:{track_id}",
+        mapping=track,
+    )
+
+    return track
 
 
 async def publish_pending_track(track_id: str):
-    """Переносит временный трек в общую библиотеку после одобрения."""
-    track = await redis_client.hgetall(f"track:{track_id}")
+    """Публикует ожидающий MP3 в общей библиотеке."""
 
-    if not track:
+    track = await get_track(track_id)
+
+    if not track or track.get("track_type") == "youtube":
         return None
 
-    if track.get("pending") != "true":
-        return track
+    await redis_client.hset(
+        f"track:{track_id}",
+        "pending",
+        "false",
+    )
 
-    old_filename = track.get("filename")
-    old_path = get_track_path(old_filename) if old_filename else None
+    await redis_client.rpush(TRACKS_KEY, track_id)
 
-    if not old_path or not old_path.is_file():
+    track["pending"] = "false"
+    return track
+
+
+async def publish_pending_youtube_track(track_id: str):
+    """Публикует ожидающий YouTube-трек."""
+
+    track = await get_track(track_id)
+
+    if not track or track.get("track_type") != "youtube":
         return None
 
-    new_filename = f"{track_id}.mp3"
-    new_path = get_track_path(new_filename)
+    await redis_client.hset(
+        f"track:{track_id}",
+        "pending",
+        "false",
+    )
 
-    if not new_path:
-        return None
+    await redis_client.rpush(TRACKS_KEY, track_id)
 
-    if new_path.exists():
-        return None
-
-    old_path.rename(new_path)
-
-    new_url = f"/music/{new_filename}"
-
-    try:
-        await redis_client.hset(
-            f"track:{track_id}",
-            mapping={
-                "filename": new_filename,
-                "url": new_url,
-                "pending": "false"
-            }
-        )
-
-        await redis_client.rpush(TRACKS_KEY, track_id)
-
-    except Exception:
-        if new_path.exists():
-            new_path.rename(old_path)
-        raise
-
-    return {
-        **track,
-        "filename": new_filename,
-        "url": new_url,
-        "pending": "false"
-    }
+    track["pending"] = "false"
+    return track
 
 
 async def delete_pending_track(track_id: str):
-    """Удаляет только временный трек, который ещё не опубликован."""
-    track = await redis_client.hgetall(f"track:{track_id}")
+    """Удаляет временный трек, который ещё не был одобрен."""
+
+    if not track_id:
+        return False
+
+    track = await get_track(track_id)
 
     if not track:
         return False
@@ -177,76 +234,118 @@ async def delete_pending_track(track_id: str):
     if track.get("pending") != "true":
         return False
 
-    await remove_track_record(
-        track_id,
-        track.get("filename")
-    )
+    file_path = await get_track_path(track_id)
+
+    if file_path and file_path.exists():
+        file_path.unlink(missing_ok=True)
+
+    await redis_client.delete(f"track:{track_id}")
+    await redis_client.lrem(TRACKS_KEY, 0, track_id)
 
     return True
 
 
 async def get_all_tracks():
-    """Возвращает общую библиотеку и очищает записи без файлов."""
-    track_ids = await redis_client.lrange(
-        TRACKS_KEY, 0, -1
-    )
+    """Возвращает опубликованные композиции библиотеки."""
 
-    tracks = []
+    track_ids = await redis_client.lrange(TRACKS_KEY, 0, -1)
+
+    result = []
 
     for track_id in track_ids:
-        track = await redis_client.hgetall(f"track:{track_id}")
+        track = await get_track(track_id)
 
         if not track:
-            await redis_client.lrem(TRACKS_KEY, 0, track_id)
             continue
 
         if track.get("pending") == "true":
-            await redis_client.lrem(TRACKS_KEY, 0, track_id)
             continue
 
-        filename = track.get("filename")
-        file_path = get_track_path(filename) if filename else None
+        result.append(track)
 
-        if not file_path or not file_path.is_file():
-            await remove_track_record(track_id, filename)
-            continue
-
-        tracks.append(track)
-
-    return tracks
+    return result
 
 
 async def get_track(track_id: str):
-    """Возвращает композицию, если её MP3-файл существует."""
-    track = await redis_client.hgetall(f"track:{track_id}")
+    """Получает композицию по ID."""
 
-    if not track:
+    if not track_id:
         return None
 
-    filename = track.get("filename")
-    file_path = get_track_path(filename) if filename else None
+    raw_track = await redis_client.hgetall(f"track:{track_id}")
 
-    if not file_path or not file_path.is_file():
-        await remove_track_record(track_id, filename)
+    if not raw_track:
+        return None
+
+    track = {
+        key.decode() if isinstance(key, bytes) else key:
+        value.decode() if isinstance(value, bytes) else value
+        for key, value in raw_track.items()
+    }
+
+    track.setdefault("track_type", "mp3")
+    track.setdefault("youtube_id", "")
+
+    if track.get("track_type") == "youtube":
+        youtube_id = track.get("youtube_id", "")
+
+        if not YOUTUBE_ID_PATTERN.fullmatch(youtube_id):
+            return None
+
+        return track
+
+    filename = track.get("filename")
+
+    if not filename:
+        return None
+
+    file_path = MUSIC_DIR / Path(filename).name
+
+    if not file_path.is_file():
         return None
 
     return track
 
 
+async def get_track_path(track_id: str):
+    """Возвращает путь к MP3-файлу. Для YouTube возвращает None."""
+
+    track = await get_track(track_id)
+
+    if not track or track.get("track_type") == "youtube":
+        return None
+
+    filename = track.get("filename")
+
+    if not filename:
+        return None
+
+    return MUSIC_DIR / Path(filename).name
+
+
+async def remove_track_record(track_id: str):
+    """Удаляет ID композиции из списка библиотеки."""
+
+    await redis_client.lrem(TRACKS_KEY, 0, track_id)
+
+
 async def delete_track(track_id: str):
-    """Полностью удаляет композицию из общей библиотеки."""
-    track = await redis_client.hgetall(f"track:{track_id}")
+    """Удаляет композицию из библиотеки и с диска, если это MP3."""
+
+    if not track_id:
+        return False
+
+    track = await get_track(track_id)
 
     if not track:
-        await redis_client.lrem(TRACKS_KEY, 0, track_id)
         return False
 
-    if track.get("pending") == "true":
-        return False
+    file_path = await get_track_path(track_id)
 
-    await remove_track_record(
-        track_id,
-        track.get("filename")
-    )
+    if file_path and file_path.exists():
+        file_path.unlink(missing_ok=True)
+
+    await redis_client.lrem(TRACKS_KEY, 0, track_id)
+    await redis_client.delete(f"track:{track_id}")
 
     return True

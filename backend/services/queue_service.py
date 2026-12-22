@@ -1,15 +1,18 @@
-
 from backend.redis_client import redis_client
 from backend.services.track_service import get_track
 
 
-def get_queue_key(code: str):
+def queue_key(code: str):
     return f"room:{code}:queue"
 
 
 async def get_queue(code: str):
+    key = queue_key(code)
+
     track_ids = await redis_client.lrange(
-        get_queue_key(code), 0, -1
+        key,
+        0,
+        -1,
     )
 
     queue = []
@@ -17,8 +20,15 @@ async def get_queue(code: str):
     for track_id in track_ids:
         track = await get_track(track_id)
 
-        if track:
-            queue.append(track)
+        if not track or track.get("pending") == "true":
+            await redis_client.lrem(
+                key,
+                0,
+                track_id,
+            )
+            continue
+
+        queue.append(track)
 
     return queue
 
@@ -26,41 +36,65 @@ async def get_queue(code: str):
 async def add_to_queue(code: str, track_id: str):
     track = await get_track(track_id)
 
-    if not track:
-        return None
+    if not track or track.get("pending") == "true":
+        return False
 
-    key = get_queue_key(code)
+    key = queue_key(code)
 
-    if await redis_client.lpos(key, track_id) is not None:
-        return None
+    existing_ids = await redis_client.lrange(
+        key,
+        0,
+        -1,
+    )
 
-    await redis_client.rpush(key, track_id)
+    if track_id in existing_ids:
+        return False
 
-    return track
+    await redis_client.rpush(
+        key,
+        track_id,
+    )
+
+    return True
 
 
 async def remove_from_queue(code: str, track_id: str):
     removed = await redis_client.lrem(
-        get_queue_key(code),
-        1,
-        track_id
+        queue_key(code),
+        0,
+        track_id,
     )
 
     return removed > 0
 
 
-async def move_in_queue(code: str, track_id: str, new_position: int):
-    key = get_queue_key(code)
+async def move_in_queue(
+    code: str,
+    track_id: str,
+    new_position: int,
+):
+    key = queue_key(code)
 
-    track_ids = await redis_client.lrange(key, 0, -1)
+    track_ids = await redis_client.lrange(
+        key,
+        0,
+        -1,
+    )
 
     if track_id not in track_ids:
         return False
 
-    if new_position < 0 or new_position >= len(track_ids):
-        return False
+    old_position = track_ids.index(track_id)
 
-    track_ids.remove(track_id)
+    new_position = max(
+        0,
+        min(new_position, len(track_ids) - 1),
+    )
+
+    if old_position == new_position:
+        return True
+
+    track_ids.pop(old_position)
     track_ids.insert(new_position, track_id)
 
     async with redis_client.pipeline(transaction=True) as pipe:
@@ -75,17 +109,23 @@ async def move_in_queue(code: str, track_id: str, new_position: int):
 
 
 async def pop_next_from_queue(code: str):
-    track_id = await redis_client.lpop(
-        get_queue_key(code)
-    )
+    key = queue_key(code)
 
-    if not track_id:
-        return None
+    while True:
+        track_id = await redis_client.lpop(key)
 
-    return await get_track(track_id)
+        if not track_id:
+            return None
+
+        track = await get_track(track_id)
+
+        if not track or track.get("pending") == "true":
+            continue
+
+        return track
 
 
 async def clear_queue(code: str):
     await redis_client.delete(
-        get_queue_key(code)
+        queue_key(code)
     )

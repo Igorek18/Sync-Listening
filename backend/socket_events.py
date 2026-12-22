@@ -3,6 +3,7 @@ import uuid
 import secrets
 import time
 import json
+
 from pathlib import Path
 from datetime import datetime
 
@@ -12,15 +13,17 @@ from backend.redis_client import redis_client
 from backend.config import (
     CHAT_HISTORY_LIMIT,
     MAX_MESSAGE_LENGTH,
-    MAX_FILE_SIZE
+    MAX_FILE_SIZE,
 )
 
 from backend.services.track_service import (
     save_track,
     save_pending_track,
-    get_all_tracks,
+    save_youtube_track,
+    delete_pending_track,
     delete_track,
-    delete_pending_track
+    get_track,
+    get_all_tracks,
 )
 
 from backend.services.voting_service import (
@@ -29,25 +32,23 @@ from backend.services.voting_service import (
     start_voting,
     close_voting,
     cast_vote,
-    get_voting_state
+    get_voting_state,
 )
 
 from backend.services.proposal_service import (
     create_proposal,
     get_proposals,
     approve_proposal,
-    reject_proposal
+    reject_proposal,
 )
 
+from backend.services.queue_service import get_queue
 
-# ==========================================
-# SOCKET.IO
-# ==========================================
 
 sio = socketio.AsyncServer(
     async_mode="asgi",
     cors_allowed_origins="*",
-    max_http_buffer_size=MAX_FILE_SIZE + 1024 * 1024
+    max_http_buffer_size=MAX_FILE_SIZE + 1024 * 1024,
 )
 
 
@@ -63,7 +64,7 @@ async def get_member(sid):
 
     username = await redis_client.hget(
         f"room:{code}:members",
-        sid
+        sid,
     )
 
     if not username:
@@ -78,9 +79,7 @@ async def check_room_owner(sid):
     if not code:
         return None
 
-    is_owner = await redis_client.get(
-        f"sid:is_owner:{sid}"
-    )
+    is_owner = await redis_client.get(f"sid:is_owner:{sid}")
 
     if is_owner != "true":
         return None
@@ -88,22 +87,18 @@ async def check_room_owner(sid):
     return code
 
 
-# ==========================================
-# ЧАТ
-# ==========================================
-
-async def save_chat_message(code: str, message: dict):
+async def send_chat_message(code: str, message: dict):
     chat_key = f"room:{code}:chat"
 
     await redis_client.rpush(
         chat_key,
-        json.dumps(message, ensure_ascii=False)
+        json.dumps(message, ensure_ascii=False),
     )
 
     await redis_client.ltrim(
         chat_key,
         -CHAT_HISTORY_LIMIT,
-        -1
+        -1,
     )
 
 
@@ -113,37 +108,33 @@ async def send_system_message(code: str, text: str):
         "type": "system",
         "username": "Система",
         "text": text,
-        "timestamp": datetime.now().isoformat(timespec="seconds")
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
     }
 
-    await save_chat_message(code, message)
+    await send_chat_message(code, message)
 
     await sio.emit(
         "new_message",
         message,
-        room=code
+        room=code,
     )
 
 
-# ==========================================
-# УЧАСТНИКИ
-# ==========================================
-
 async def send_room_users(code: str):
     members = await redis_client.hgetall(
-        f"room:{code}:members"
+        f"room:{code}:members",
     )
 
     await sio.emit(
         "room_users",
         list(members.values()),
-        room=code
+        room=code,
     )
 
     detailed_members = [
         {
             "sid": sid,
-            "username": username
+            "username": username,
         }
         for sid, username in members.items()
     ]
@@ -151,13 +142,9 @@ async def send_room_users(code: str):
     await sio.emit(
         "room_users_detailed",
         detailed_members,
-        room=code
+        room=code,
     )
 
-
-# ==========================================
-# ГОЛОСОВАНИЕ И ПРЕДЛОЖЕНИЯ
-# ==========================================
 
 async def send_voting_update(code: str):
     state = await get_voting_state(code)
@@ -165,7 +152,7 @@ async def send_voting_update(code: str):
     await sio.emit(
         "voting_update",
         state,
-        room=code
+        room=code,
     )
 
 
@@ -175,8 +162,17 @@ async def send_proposals_update(code: str):
     await sio.emit(
         "proposals_update",
         proposals,
-        room=code
+        room=code,
     )
+
+
+async def send_queue_update(code: str):
+    queue = await get_queue(code)
+
+    # Поддерживаем оба названия события для совместимости
+    # с предыдущими версиями клиента.
+    await sio.emit("queue_update", queue, room=code)
+    await sio.emit("queue_updated", queue, room=code)
 
 
 # ==========================================
@@ -194,11 +190,10 @@ async def connect(sid, environ, auth=None):
 
 @sio.event
 async def join_room(sid, data):
-
     if not isinstance(data, dict):
         data = {}
 
-    code = str(data.get("code", "")).upper()
+    code = str(data.get("code", "")).upper().strip()
     username = str(data.get("username", "")).strip()
     owner_token = str(data.get("owner_token", ""))
 
@@ -206,7 +201,7 @@ async def join_room(sid, data):
         await sio.emit(
             "room_error",
             {"message": "Введите код комнаты и имя"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -214,7 +209,7 @@ async def join_room(sid, data):
         await sio.emit(
             "room_error",
             {"message": "Имя не должно превышать 30 символов"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -225,7 +220,7 @@ async def join_room(sid, data):
         await sio.emit(
             "room_error",
             {"message": "Комната не найдена"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -240,31 +235,31 @@ async def join_room(sid, data):
     old_room = await redis_client.get(f"sid:room:{sid}")
 
     if old_room:
-
         old_username = await redis_client.hget(
             f"room:{old_room}:members",
-            sid
+            sid,
         )
 
         await redis_client.hdel(
             f"room:{old_room}:members",
-            sid
+            sid,
         )
 
         await redis_client.delete(
             f"sid:room:{sid}",
-            f"sid:is_owner:{sid}"
+            f"sid:is_owner:{sid}",
         )
 
         await sio.leave_room(sid, old_room)
 
         await send_room_users(old_room)
         await send_proposals_update(old_room)
+        await send_queue_update(old_room)
 
         if old_username:
             await send_system_message(
                 old_room,
-                f"{old_username} покинул комнату"
+                f"{old_username} покинул комнату",
             )
 
     await sio.enter_room(sid, code)
@@ -272,17 +267,14 @@ async def join_room(sid, data):
     await redis_client.hset(
         f"room:{code}:members",
         sid,
-        username
+        username,
     )
 
-    await redis_client.set(
-        f"sid:room:{sid}",
-        code
-    )
+    await redis_client.set(f"sid:room:{sid}", code)
 
     await redis_client.set(
         f"sid:is_owner:{sid}",
-        "true" if is_owner else "false"
+        "true" if is_owner else "false",
     )
 
     state = await redis_client.hgetall(room_key)
@@ -305,15 +297,15 @@ async def join_room(sid, data):
             "code": code,
             "username": username,
             "is_owner": is_owner,
-            "state": state
+            "state": state,
         },
-        to=sid
+        to=sid,
     )
 
     raw_history = await redis_client.lrange(
         f"room:{code}:chat",
         0,
-        -1
+        -1,
     )
 
     history = []
@@ -324,29 +316,31 @@ async def join_room(sid, data):
         except (json.JSONDecodeError, TypeError):
             continue
 
-    await sio.emit(
-        "chat_history",
-        history,
-        to=sid
-    )
+    await sio.emit("chat_history", history, to=sid)
 
     await send_room_users(code)
 
     await send_system_message(
         code,
-        f"{username} присоединился к комнате"
+        f"{username} присоединился к комнате",
     )
 
     await sio.emit(
         "voting_update",
         await get_voting_state(code),
-        to=sid
+        to=sid,
     )
 
     await sio.emit(
         "proposals_update",
         await get_proposals(code),
-        to=sid
+        to=sid,
+    )
+
+    await sio.emit(
+        "queue_update",
+        await get_queue(code),
+        to=sid,
     )
 
     print(
@@ -361,7 +355,6 @@ async def join_room(sid, data):
 
 @sio.event
 async def leave_room(sid):
-
     code, username = await get_member(sid)
 
     if not code:
@@ -369,39 +362,39 @@ async def leave_room(sid):
 
     await redis_client.hdel(
         f"room:{code}:members",
-        sid
+        sid,
     )
 
     await redis_client.delete(
         f"sid:room:{sid}",
-        f"sid:is_owner:{sid}"
+        f"sid:is_owner:{sid}",
     )
 
     await sio.leave_room(sid, code)
 
     await send_room_users(code)
     await send_proposals_update(code)
+    await send_queue_update(code)
 
     await send_system_message(
         code,
-        f"{username} покинул комнату"
+        f"{username} покинул комнату",
     )
 
 
 # ==========================================
-# ОТПРАВКА СООБЩЕНИЙ
+# ЧАТ
 # ==========================================
 
 @sio.event
 async def send_message(sid, data):
-
     code, username = await get_member(sid)
 
     if not code:
         await sio.emit(
             "chat_error",
             {"message": "Сначала войди в комнату"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -417,7 +410,7 @@ async def send_message(sid, data):
         await sio.emit(
             "chat_error",
             {"message": "Сообщение слишком длинное"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -426,15 +419,15 @@ async def send_message(sid, data):
         "type": "user",
         "username": username,
         "text": message_text,
-        "timestamp": datetime.now().isoformat(timespec="seconds")
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
     }
 
-    await save_chat_message(code, message)
+    await send_chat_message(code, message)
 
     await sio.emit(
         "new_message",
         message,
-        room=code
+        room=code,
     )
 
 
@@ -444,7 +437,6 @@ async def send_message(sid, data):
 
 @sio.event
 async def playback_action(sid, data):
-
     if not isinstance(data, dict):
         data = {}
 
@@ -454,9 +446,11 @@ async def playback_action(sid, data):
         await sio.emit(
             "room_error",
             {
-                "message": "Только создатель комнаты может управлять музыкой"
+                "message": (
+                    "Только создатель комнаты может управлять музыкой"
+                )
             },
-            to=sid
+            to=sid,
         )
         return
 
@@ -467,7 +461,7 @@ async def playback_action(sid, data):
 
     action = data.get("action")
 
-    if action not in ["play", "pause", "seek"]:
+    if action not in {"play", "pause", "seek", "stop"}:
         return
 
     track_id = (
@@ -479,19 +473,17 @@ async def playback_action(sid, data):
         await sio.emit(
             "room_error",
             {"message": "Сначала выберите музыку"},
-            to=sid
+            to=sid,
         )
         return
 
-    track = await redis_client.hgetall(
-        f"track:{track_id}"
-    )
+    track = await get_track(track_id)
 
     if not track or track.get("pending") == "true":
         await sio.emit(
             "room_error",
-            {"message": "Трек не найден или ещё не одобрен"},
-            to=sid
+            {"message": "Композиция не найдена или не одобрена"},
+            to=sid,
         )
         return
 
@@ -501,26 +493,32 @@ async def playback_action(sid, data):
         position = 0
 
     if action == "seek":
-        playing = await redis_client.hget(
-            room_key,
-            "playing"
-        )
+        playing = await redis_client.hget(room_key, "playing")
         playing = playing == "true"
     else:
         playing = action == "play"
 
+    if action == "stop":
+        playing = False
+        position = 0
+
     updated_at = time.time()
+
+    track_type = track.get("track_type", "mp3")
+    youtube_id = track.get("youtube_id", "")
 
     await redis_client.hset(
         room_key,
         mapping={
             "track_id": track_id,
-            "track_url": track["url"],
-            "track_title": track["title"],
+            "track_url": track.get("url", ""),
+            "track_title": track.get("title", "Без названия"),
+            "track_type": track_type,
+            "youtube_id": youtube_id,
             "playing": str(playing).lower(),
             "position": str(position),
-            "updated_at": str(updated_at)
-        }
+            "updated_at": str(updated_at),
+        },
     )
 
     await sio.emit(
@@ -528,30 +526,163 @@ async def playback_action(sid, data):
         {
             "action": action,
             "track_id": track_id,
-            "track_url": track["url"],
-            "track_title": track["title"],
+            "track_url": track.get("url", ""),
+            "track_title": track.get("title", "Без названия"),
+            "track_type": track_type,
+            "youtube_id": youtube_id,
             "playing": playing,
             "position": position,
-            "updated_at": updated_at
+            "updated_at": updated_at,
         },
-        room=code
+        room=code,
     )
 
 
 # ==========================================
-# ПРЕДЛОЖЕНИЯ МУЗЫКИ
+# УДАЛЕНИЕ КОМПОЗИЦИИ ИЗ БИБЛИОТЕКИ
+# ==========================================
+
+@sio.event
+async def track_delete(sid, data):
+    code = await check_room_owner(sid)
+
+    if not code:
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Удалять композиции может только создатель комнаты",
+            },
+            to=sid,
+        )
+        return
+
+    if not isinstance(data, dict):
+        return
+
+    track_id = str(data.get("track_id", "")).strip()
+
+    if not track_id:
+        return
+
+    track = await get_track(track_id)
+
+    if not track or track.get("pending") == "true":
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Композиция не найдена",
+            },
+            to=sid,
+        )
+        return
+
+    room_key = f"room:{code}"
+
+    await redis_client.lrem(
+        f"room:{code}:queue",
+        0,
+        track_id,
+    )
+
+    deleted = await delete_track(track_id)
+
+    if not deleted:
+        await sio.emit(
+            "track_delete_result",
+            {
+                "success": False,
+                "message": "Не удалось удалить композицию",
+            },
+            to=sid,
+        )
+        return
+
+    await remove_candidate(code, track_id)
+
+    current_track_id = await redis_client.hget(
+        room_key,
+        "track_id",
+    )
+
+    if isinstance(current_track_id, bytes):
+        current_track_id = current_track_id.decode()
+
+    if current_track_id == track_id:
+        await redis_client.hset(
+            room_key,
+            mapping={
+                "track_id": "",
+                "track_url": "",
+                "track_title": "",
+                "track_type": "",
+                "youtube_id": "",
+                "playing": "false",
+                "position": "0",
+                "updated_at": str(time.time()),
+            },
+        )
+
+        await sio.emit(
+            "playback_changed",
+            {
+                "action": "stop",
+                "track_id": track_id,
+                "track_url": "",
+                "track_title": "",
+                "track_type": "",
+                "youtube_id": "",
+                "playing": False,
+                "position": 0,
+                "updated_at": time.time(),
+            },
+            room=code,
+        )
+
+    await sio.emit(
+        "track_removed",
+        {"track_id": track_id},
+        room=code,
+    )
+
+    await sio.emit(
+        "tracks_updated",
+        await get_all_tracks(),
+        room=code,
+    )
+
+    await send_queue_update(code)
+    await send_voting_update(code)
+
+    await sio.emit(
+        "track_delete_result",
+        {
+            "success": True,
+            "message": "Композиция удалена из библиотеки",
+        },
+        to=sid,
+    )
+
+    await send_system_message(
+        code,
+        f"Композиция «{track.get('title', 'Без названия')}» удалена из библиотеки",
+    )
+
+
+# ==========================================
+# ПРЕДЛОЖЕНИЯ ИЗ БИБЛИОТЕКИ
 # ==========================================
 
 @sio.event
 async def proposal_create(sid, data):
-
     code, username = await get_member(sid)
 
     if not code:
         await sio.emit(
             "proposal_error",
             {"message": "Сначала войдите в комнату"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -564,7 +695,7 @@ async def proposal_create(sid, data):
         await sio.emit(
             "proposal_error",
             {"message": "Не выбрана композиция"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -572,14 +703,14 @@ async def proposal_create(sid, data):
         code,
         track_id,
         sid,
-        username
+        username,
     )
 
     if not proposal:
         await sio.emit(
             "proposal_error",
             {"message": "Композиция не найдена"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -587,13 +718,12 @@ async def proposal_create(sid, data):
 
     await send_system_message(
         code,
-        f"{username} предложил композицию: {proposal['title']}"
+        f"{username} предложил композицию: {proposal['title']}",
     )
 
 
 @sio.event
 async def proposal_get(sid, data=None):
-
     code, username = await get_member(sid)
 
     if not code:
@@ -602,7 +732,7 @@ async def proposal_get(sid, data=None):
     await sio.emit(
         "proposals_update",
         await get_proposals(code),
-        to=sid
+        to=sid,
     )
 
 
@@ -612,14 +742,13 @@ async def proposal_get(sid, data=None):
 
 @sio.event
 async def track_upload_proposal(sid, data):
-
     code, username = await get_member(sid)
 
     if not code:
         await sio.emit(
             "proposal_error",
             {"message": "Сначала войдите в комнату"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -633,7 +762,7 @@ async def track_upload_proposal(sid, data):
         await sio.emit(
             "proposal_error",
             {"message": "Можно загружать только MP3-файлы"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -643,7 +772,7 @@ async def track_upload_proposal(sid, data):
         await sio.emit(
             "proposal_error",
             {"message": "Некорректный файл"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -653,7 +782,7 @@ async def track_upload_proposal(sid, data):
         await sio.emit(
             "proposal_error",
             {"message": "Файл пустой"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -661,7 +790,7 @@ async def track_upload_proposal(sid, data):
         await sio.emit(
             "proposal_error",
             {"message": "Максимальный размер файла — 30 МБ"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -670,7 +799,8 @@ async def track_upload_proposal(sid, data):
     try:
         track = await save_pending_track(
             filename,
-            content
+            content,
+            username,
         )
 
         proposal = await create_proposal(
@@ -678,7 +808,7 @@ async def track_upload_proposal(sid, data):
             track["id"],
             sid,
             username,
-            is_uploaded=True
+            is_uploaded=True,
         )
 
         if not proposal:
@@ -687,7 +817,7 @@ async def track_upload_proposal(sid, data):
             await sio.emit(
                 "proposal_error",
                 {"message": "Не удалось создать предложение"},
-                to=sid
+                to=sid,
             )
             return
 
@@ -695,289 +825,218 @@ async def track_upload_proposal(sid, data):
 
         await send_system_message(
             code,
-            f"{username} загрузил и предложил композицию: "
-            f"{proposal['title']}"
+            f"{username} загрузил и предложил композицию: {proposal['title']}",
         )
 
         await sio.emit(
             "track_upload_result",
             {
                 "success": True,
-                "message": "Композиция отправлена на рассмотрение",
+                "message": (
+                    "Композиция загружена и отправлена на рассмотрение"
+                ),
                 "track": track,
-                "proposal": proposal
+                "proposal": proposal,
             },
-            to=sid
+            to=sid,
         )
 
     except Exception as error:
         print(f"Ошибка загрузки музыки: {error}")
 
         if track:
-            try:
-                await delete_pending_track(track["id"])
-            except Exception as cleanup_error:
-                print(
-                    f"Ошибка удаления временного файла: {cleanup_error}"
-                )
+            await delete_pending_track(track["id"])
 
         await sio.emit(
             "proposal_error",
             {"message": "Ошибка при загрузке композиции"},
-            to=sid
+            to=sid,
         )
 
 
 # ==========================================
-# УДАЛЕНИЕ ИЗ ОБЩЕЙ МУЗЫКАЛЬНОЙ БИБЛИОТЕКИ
+# ПРЕДЛОЖЕНИЕ YOUTUBE
 # ==========================================
 
 @sio.event
-async def track_delete(sid, data):
-
-    code = await check_room_owner(sid)
+async def youtube_proposal_create(sid, data):
+    code, username = await get_member(sid)
 
     if not code:
         await sio.emit(
-            "track_delete_result",
-            {
-                "success": False,
-                "message": "Удалять музыку может только создатель комнаты"
-            },
-            to=sid
+            "proposal_error",
+            {"message": "Сначала войдите в комнату"},
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
+        return
+
+    url = str(data.get("url", "")).strip()
+    title = str(data.get("title", "")).strip()
+
+    if not url:
         await sio.emit(
-            "track_delete_result",
-            {
-                "success": False,
-                "message": "Некорректный запрос на удаление"
-            },
-            to=sid
+            "proposal_error",
+            {"message": "Укажите ссылку на YouTube"},
+            to=sid,
         )
         return
 
-    track_id = str(data.get("track_id", "")).strip()
-
-    if not track_id:
-        await sio.emit(
-            "track_delete_result",
-            {
-                "success": False,
-                "message": "Не указан ID композиции"
-            },
-            to=sid
-        )
-        return
+    track = None
 
     try:
-        success = await delete_track(track_id)
+        track = await save_youtube_track(
+            url,
+            title,
+            username,
+        )
 
-        if not success:
+        proposal = await create_proposal(
+            code,
+            track["id"],
+            sid,
+            username,
+            is_uploaded=True,
+        )
+
+        if not proposal:
+            await delete_pending_track(track["id"])
+
             await sio.emit(
-                "track_delete_result",
-                {
-                    "success": False,
-                    "message": "Композиция не найдена"
-                },
-                to=sid
+                "proposal_error",
+                {"message": "Не удалось создать предложение"},
+                to=sid,
             )
             return
 
-        print(f"[DELETE] Удалён трек: {track_id}")
+        await send_proposals_update(code)
 
-        # Сбрасываем состояние во всех комнатах,
-        # где текущий трек совпадает с удаляемым.
-        async for raw_key in redis_client.scan_iter(match="room:*"):
-
-            key = (
-                raw_key.decode("utf-8")
-                if isinstance(raw_key, bytes)
-                else str(raw_key)
-            )
-
-            room_code = key[len("room:"):]
-
-            if not room_code or ":" in room_code:
-                continue
-
-            playing_track_id = await redis_client.hget(
-                key,
-                "track_id"
-            )
-
-            if playing_track_id is None:
-                continue
-
-            if isinstance(playing_track_id, bytes):
-                playing_track_id = playing_track_id.decode("utf-8")
-
-            playing_track_id = str(playing_track_id).strip()
-
-            if playing_track_id != track_id:
-                continue
-
-            await redis_client.hset(
-                key,
-                mapping={
-                    "track_id": "",
-                    "track_url": "",
-                    "track_title": "",
-                    "playing": "false",
-                    "position": "0",
-                    "updated_at": str(time.time())
-                }
-            )
-
-            print(
-                f"[DELETE] Состояние воспроизведения сброшено "
-                f"в комнате {room_code}"
-            )
-
-        # Уведомляем все подключённые клиенты.
-        # Клиенты остановят только удаляемый трек.
-        await sio.emit(
-            "track_removed",
-            {"track_id": track_id}
-        )
-
-        tracks = await get_all_tracks()
-
-        await sio.emit(
-            "tracks_updated",
-            tracks
+        await send_system_message(
+            code,
+            f"{username} предложил YouTube-композицию: {proposal['title']}",
         )
 
         await sio.emit(
-            "track_delete_result",
+            "youtube_proposal_result",
             {
                 "success": True,
-                "message": "Композиция удалена. Воспроизведение остановлено."
+                "message": (
+                    "YouTube-композиция отправлена на рассмотрение"
+                ),
+                "proposal": proposal,
             },
-            to=sid
+            to=sid,
         )
 
-        print(f"[DELETE] Удаление трека {track_id} завершено")
+    except ValueError as error:
+        await sio.emit(
+            "proposal_error",
+            {"message": str(error)},
+            to=sid,
+        )
 
     except Exception as error:
-        print(f"[DELETE ERROR] {repr(error)}")
+        print(f"YouTube proposal error: {error}")
+
+        if track:
+            await delete_pending_track(track["id"])
 
         await sio.emit(
-            "track_delete_result",
-            {
-                "success": False,
-                "message": "Произошла ошибка при удалении композиции"
-            },
-            to=sid
+            "proposal_error",
+            {"message": "Ошибка при отправке YouTube-ссылки"},
+            to=sid,
         )
 
 
 # ==========================================
-# ОДОБРЕНИЕ ПРЕДЛОЖЕНИЯ
+# ОДОБРЕНИЕ И ОТКЛОНЕНИЕ ПРЕДЛОЖЕНИЙ
 # ==========================================
 
 @sio.event
 async def proposal_approve(sid, data):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "proposal_error",
             {"message": "Только создатель может одобрять предложения"},
-            to=sid
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
         return
 
-    proposal_id = str(
-        data.get("proposal_id", "")
-    ).strip()
+    proposal_id = str(data.get("proposal_id", "")).strip()
 
     if not proposal_id:
         return
 
-    proposal = await approve_proposal(
-        code,
-        proposal_id
-    )
+    proposal = await approve_proposal(code, proposal_id)
 
     if not proposal:
         await sio.emit(
             "proposal_error",
             {"message": "Предложение не найдено или уже обработано"},
-            to=sid
+            to=sid,
         )
         return
 
     success = await add_candidate(
         code,
-        proposal["track_id"]
+        proposal["track_id"],
     )
 
     if not success:
         await sio.emit(
             "proposal_error",
             {"message": "Не удалось добавить композицию в голосование"},
-            to=sid
+            to=sid,
         )
         return
 
     await send_proposals_update(code)
     await send_voting_update(code)
-
     await sio.emit(
         "tracks_updated",
-        await get_all_tracks()
+        await get_all_tracks(),
     )
 
     await send_system_message(
         code,
-        f"Создатель добавил в голосование: {proposal['title']}"
+        f"Создатель добавил в голосование: {proposal['title']}",
     )
 
 
-# ==========================================
-# ОТКЛОНЕНИЕ ПРЕДЛОЖЕНИЯ
-# ==========================================
-
 @sio.event
 async def proposal_reject(sid, data):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "proposal_error",
             {"message": "Только создатель может отклонять предложения"},
-            to=sid
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
         return
 
-    proposal_id = str(
-        data.get("proposal_id", "")
-    ).strip()
+    proposal_id = str(data.get("proposal_id", "")).strip()
 
     if not proposal_id:
         return
 
-    proposal = await reject_proposal(
-        code,
-        proposal_id
-    )
+    proposal = await reject_proposal(code, proposal_id)
 
     if not proposal:
         await sio.emit(
             "proposal_error",
             {"message": "Предложение не найдено или уже обработано"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -985,7 +1044,7 @@ async def proposal_reject(sid, data):
 
     await send_system_message(
         code,
-        f"Создатель отклонил предложение: {proposal['title']}"
+        f"Создатель отклонил предложение: {proposal['title']}",
     )
 
 
@@ -995,80 +1054,73 @@ async def proposal_reject(sid, data):
 
 @sio.event
 async def kick_member(sid, data):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "room_error",
             {"message": "Только создатель может удалять участников"},
-            to=sid
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
         return
 
-    target_sid = str(
-        data.get("target_sid", "")
-    ).strip()
+    target_sid = str(data.get("target_sid", "")).strip()
 
     if not target_sid or target_sid == sid:
         return
 
     target_username = await redis_client.hget(
         f"room:{code}:members",
-        target_sid
+        target_sid,
     )
 
     if not target_username:
         await sio.emit(
             "room_error",
             {"message": "Участник не найден"},
-            to=sid
+            to=sid,
         )
         return
 
     target_is_owner = await redis_client.get(
-        f"sid:is_owner:{target_sid}"
+        f"sid:is_owner:{target_sid}",
     )
 
     if target_is_owner == "true":
         await sio.emit(
             "room_error",
             {"message": "Нельзя исключить создателя комнаты"},
-            to=sid
+            to=sid,
         )
         return
 
     await redis_client.hdel(
         f"room:{code}:members",
-        target_sid
+        target_sid,
     )
 
     await redis_client.delete(
         f"sid:room:{target_sid}",
-        f"sid:is_owner:{target_sid}"
+        f"sid:is_owner:{target_sid}",
     )
 
     await sio.emit(
         "kicked",
         {"message": "Создатель исключил вас из комнаты"},
-        to=target_sid
+        to=target_sid,
     )
 
-    await sio.leave_room(
-        target_sid,
-        code
-    )
-
+    await sio.leave_room(target_sid, code)
     await sio.disconnect(target_sid)
 
     await send_room_users(code)
 
     await send_system_message(
         code,
-        f"{target_username} был исключён из комнаты"
+        f"{target_username} был исключён из комнаты",
     )
 
 
@@ -1078,7 +1130,6 @@ async def kick_member(sid, data):
 
 @sio.event
 async def voting_get_state(sid, data=None):
-
     code, username = await get_member(sid)
 
     if not code:
@@ -1087,43 +1138,37 @@ async def voting_get_state(sid, data=None):
     await sio.emit(
         "voting_update",
         await get_voting_state(code),
-        to=sid
+        to=sid,
     )
 
 
 @sio.event
 async def voting_add_candidate(sid, data):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "voting_error",
             {"message": "Только создатель может добавлять композиции"},
-            to=sid
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
         return
 
-    track_id = str(
-        data.get("track_id", "")
-    ).strip()
+    track_id = str(data.get("track_id", "")).strip()
 
     if not track_id:
         return
 
-    success = await add_candidate(
-        code,
-        track_id
-    )
+    success = await add_candidate(code, track_id)
 
     if not success:
         await sio.emit(
             "voting_error",
             {"message": "Композиция не найдена"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -1132,45 +1177,37 @@ async def voting_add_candidate(sid, data):
 
 @sio.event
 async def voting_remove_candidate(sid, data):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "voting_error",
             {"message": "Только создатель может удалять композиции"},
-            to=sid
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
         return
 
-    track_id = str(
-        data.get("track_id", "")
-    ).strip()
+    track_id = str(data.get("track_id", "")).strip()
 
     if not track_id:
         return
 
-    await remove_candidate(
-        code,
-        track_id
-    )
-
+    await remove_candidate(code, track_id)
     await send_voting_update(code)
 
 
 @sio.event
 async def voting_start(sid, data=None):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "voting_error",
             {"message": "Только создатель может начать голосование"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -1180,7 +1217,7 @@ async def voting_start(sid, data=None):
         await sio.emit(
             "voting_error",
             {"message": "Добавьте хотя бы одну композицию"},
-            to=sid
+            to=sid,
         )
         return
 
@@ -1189,56 +1226,47 @@ async def voting_start(sid, data=None):
 
 @sio.event
 async def voting_close(sid, data=None):
-
     code = await check_room_owner(sid)
 
     if not code:
         await sio.emit(
             "voting_error",
             {"message": "Только создатель может завершить голосование"},
-            to=sid
+            to=sid,
         )
         return
 
     await close_voting(code)
-
     await send_voting_update(code)
 
 
 @sio.event
 async def voting_vote(sid, data):
-
     code, username = await get_member(sid)
 
     if not code:
         await sio.emit(
             "voting_error",
             {"message": "Сначала войдите в комнату"},
-            to=sid
+            to=sid,
         )
         return
 
     if not isinstance(data, dict):
         return
 
-    track_id = str(
-        data.get("track_id", "")
-    ).strip()
+    track_id = str(data.get("track_id", "")).strip()
 
     if not track_id:
         return
 
-    result = await cast_vote(
-        code,
-        sid,
-        track_id
-    )
+    result = await cast_vote(code, sid, track_id)
 
     if not result["success"]:
         await sio.emit(
             "voting_error",
             {"message": result["message"]},
-            to=sid
+            to=sid,
         )
         return
 
@@ -1251,28 +1279,27 @@ async def voting_vote(sid, data):
 
 @sio.event
 async def disconnect(sid):
-
     code, username = await get_member(sid)
 
     if code:
-
         await redis_client.hdel(
             f"room:{code}:members",
-            sid
+            sid,
         )
 
         await redis_client.delete(
             f"sid:room:{sid}",
-            f"sid:is_owner:{sid}"
+            f"sid:is_owner:{sid}",
         )
 
         await send_room_users(code)
         await send_proposals_update(code)
+        await send_queue_update(code)
 
         if username:
             await send_system_message(
                 code,
-                f"{username} отключился от комнаты"
+                f"{username} отключился от комнаты",
             )
 
     print(f"Пользователь отключился: {sid}")
